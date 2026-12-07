@@ -61,6 +61,7 @@ class SettingsActivity : AppCompatActivity() {
         DynamicColors.applyToActivityIfAvailable(this)
         super.onCreate(savedInstanceState)
         migrateCategoryModes()
+        migrateServerAddress()
         ensureUserId()
 
         val containerId = View.generateViewId()
@@ -161,7 +162,9 @@ class SettingsActivity : AppCompatActivity() {
                 isIconSpaceReserved = false
                 widgetLayoutResource = R.layout.preference_widget_chevron
                 fun refreshServer() {
-                    summary = host.modulePreferences().getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL)
+                    summary = ServerConnection.resolve(
+                        host.modulePreferences().getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).orEmpty(),
+                    )
                 }
                 refreshServer()
                 setOnPreferenceClickListener {
@@ -595,7 +598,12 @@ class SettingsActivity : AppCompatActivity() {
     private fun settingsBundle(): Bundle {
         val preferences = modulePreferences()
         return Bundle().apply {
-            putString(SettingsContract.KEY_SERVER_URL, preferences.getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL))
+            putString(
+                SettingsContract.KEY_SERVER_URL,
+                ServerConnection.resolve(
+                    preferences.getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).orEmpty(),
+                ),
+            )
             putBoolean(SettingsContract.KEY_ENABLED, preferences.getBoolean(SettingsContract.KEY_ENABLED, true))
             putBoolean(SettingsContract.KEY_NOTIFY_FOUND, preferences.getBoolean(SettingsContract.KEY_NOTIFY_FOUND, true))
             putBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, preferences.getBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, true))
@@ -620,6 +628,18 @@ class SettingsActivity : AppCompatActivity() {
                 )
             }
         }
+    }
+
+    /**
+     * 旧版本内置的三个接入点全部停用，保存在配置里的旧地址直接迁移到新的默认地址，
+     * 避免用户升级后仍停在失效地址上并看到请求失败。
+     */
+    private fun migrateServerAddress() {
+        val preferences = modulePreferences()
+        val stored = preferences.getString(SettingsContract.KEY_SERVER_URL, null) ?: return
+        if (!ServerConnection.isRetiredPreset(stored)) return
+        preferences.edit().putString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).apply()
+        Log.d("migrated retired server preset to ${ServerConnection.DEFAULT_URL}")
     }
 
     private fun migrateCategoryModes() {

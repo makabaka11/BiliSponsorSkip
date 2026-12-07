@@ -88,11 +88,16 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
             settings = settings,
             localStatsStore = LocalSkipStatsStore(application),
         )
+        // dex 扫描结果按宿主版本持久化，DexKit 实例在本次初始化内共享，用完立即释放。
+        val dexMethodCache = DexMethodCache.open(application, lpparam.packageName, lpparam.appInfo.sourceDir)
+        val dexScanner = DexKitScanner(lpparam.appInfo.sourceDir) {
+            DexKitNativeLoader.ensureLoaded(application)
+        }
         val playerNotice = BiliPlayerNoticeBridge(
-            apkPath = lpparam.appInfo.sourceDir,
             packageName = lpparam.packageName,
             classLoader = lpparam.classLoader,
-            ensureDexKitLoaded = { DexKitNativeLoader.ensureLoaded(application) },
+            scanner = dexScanner,
+            cache = dexMethodCache,
         )
         controller.bindPlayerNotice(playerNotice)
         settings.onLocalStatsSyncRequested = controller::syncLocalStats
@@ -113,17 +118,21 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         }.onFailure { Log.e("failed to install video identity hooks", it) }
 
         Thread({
-            runCatching { playerNotice.install() }
-                .onFailure { Log.e("failed to install interactive player notice bridge", it) }
-            runCatching {
-                PlayerHook(
-                    lpparam.appInfo.sourceDir,
-                    lpparam.classLoader,
-                    controller,
-                    ensureDexKitLoaded = { DexKitNativeLoader.ensureLoaded(application) },
-                ).install()
-            }.onFailure {
-                controller.reportPlayerFailure("Hook 安装", it)
+            try {
+                runCatching { playerNotice.install() }
+                    .onFailure { Log.e("failed to install interactive player notice bridge", it) }
+                runCatching {
+                    PlayerHook(
+                        lpparam.classLoader,
+                        controller,
+                        dexScanner,
+                        dexMethodCache,
+                    ).install()
+                }.onFailure {
+                    controller.reportPlayerFailure("Hook 安装", it)
+                }
+            } finally {
+                dexScanner.close()
             }
         }, "BiliSponsorSkip-dex").apply { isDaemon = true }.start()
     }

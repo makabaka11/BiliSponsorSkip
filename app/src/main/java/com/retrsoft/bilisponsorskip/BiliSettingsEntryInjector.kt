@@ -200,7 +200,7 @@ private class EmbeddedSettingsDialog(
         body.addView(spinnerRow("最短片段时长", "更短的片段不会提示或跳过", minimumDurationSpinner))
 
         body.addView(section("服务器连接"))
-        val serverRow = actionRow("选择接入点与测试延迟", "支持官方地址和自定义地址；保存设置后生效") {
+        val serverRow = actionRow("选择接入点与测试延迟", "支持预置地址 A/B 和自定义地址；保存设置后生效") {
             showServerConnectionDialog(activity, serverUrl) { url ->
                 serverUrl = url
                 Toast.makeText(activity, "已选择 $url，保存设置后生效", Toast.LENGTH_SHORT).show()

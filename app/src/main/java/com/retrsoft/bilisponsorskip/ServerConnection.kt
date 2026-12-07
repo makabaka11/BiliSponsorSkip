@@ -8,11 +8,19 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 internal object ServerConnection {
-    const val DEFAULT_URL = "https://www.bsbsb.top"
+    const val DEFAULT_URL = "https://bsb.prts.cc"
+
+    /** 预置接入点：地址 A 为默认地址，地址 B 为备用地址。 */
     val presets = linkedMapOf(
-        "主站" to DEFAULT_URL,
-        "官方别名" to "https://bsbsb.cc",
-        "官方镜像" to "http://103.236.70.57:9876",
+        "地址 A（默认）" to DEFAULT_URL,
+        "地址 B" to "https://bsb.mugendaimewtype.com",
+    )
+
+    /** 旧版本内置的接入点已全部停用，读取旧配置时统一迁移到默认地址。 */
+    private val retiredPresets = setOf(
+        "https://www.bsbsb.top",
+        "https://bsbsb.cc",
+        "http://103.236.70.57:9876",
     )
 
     fun normalize(value: String): String? = runCatching {
@@ -23,6 +31,13 @@ internal object ServerConnection {
         require(uri.port == -1 || uri.port in 1..65535)
         uri.toASCIIString().trimEnd('/')
     }.getOrNull()
+
+    /** 已停用的旧预置地址（含用户手工保存过的那几个旧地址）。 */
+    fun isRetiredPreset(value: String): Boolean = value.trim().trimEnd('/') in retiredPresets
+
+    /** 读取配置时的唯一入口：迁移停用地址，再校验格式，最后回落到默认地址。 */
+    fun resolve(value: String): String =
+        normalize(if (isRetiredPreset(value)) DEFAULT_URL else value) ?: DEFAULT_URL
 
     data class ProbeResult(val available: Boolean, val elapsedMs: Long, val message: String)
 

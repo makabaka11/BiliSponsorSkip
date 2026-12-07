@@ -210,7 +210,7 @@ internal class SettingsRepository(
         getString: (String, String) -> String,
         contains: (String) -> Boolean,
     ) = SettingsSnapshot(
-        serverUrl = ServerConnection.normalize(getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL)) ?: ServerConnection.DEFAULT_URL,
+        serverUrl = ServerConnection.resolve(getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL)),
         enabled = getBoolean(SettingsContract.KEY_ENABLED, true),
         notifyFound = getBoolean(SettingsContract.KEY_NOTIFY_FOUND, true),
         notifySkipped = getBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, true),

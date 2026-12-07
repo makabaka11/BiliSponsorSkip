@@ -12,3 +12,5 @@ captures/
 release-secrets.txt
 dist/
 artifacts/
+.workbuddy/
+

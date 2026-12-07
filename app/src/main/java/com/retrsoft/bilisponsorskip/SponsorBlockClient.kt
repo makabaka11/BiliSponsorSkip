@@ -10,7 +10,7 @@ import java.security.MessageDigest
 internal class SponsorBlockClient(
     private val serverUrl: () -> String = { ServerConnection.DEFAULT_URL },
 ) {
-    private val server: String get() = ServerConnection.normalize(serverUrl()) ?: ServerConnection.DEFAULT_URL
+    private val server: String get() = ServerConnection.resolve(serverUrl())
     data class UserContributionStats(
         val viewCount: Long,
         val minutesSaved: Double,

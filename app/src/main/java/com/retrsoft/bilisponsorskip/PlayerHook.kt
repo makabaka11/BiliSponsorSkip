@@ -2,7 +2,7 @@ package com.retrsoft.bilisponsorskip
 
 import android.os.Handler
 import android.os.Looper
-import android.os.Process
+import android.os.SystemClock
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import org.luckypray.dexkit.DexKitBridge
@@ -14,10 +14,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 internal class PlayerHook(
-    private val apkPath: String,
     private val classLoader: ClassLoader,
     private val controller: SkipController,
-    private val ensureDexKitLoaded: () -> Unit,
+    private val scanner: DexKitScanner,
+    private val cache: DexMethodCache,
 ) {
     private data class Resolution(
         val seekMethod: Method,
@@ -38,19 +38,54 @@ internal class PlayerHook(
     private val firstPositionLogged = AtomicBoolean(false)
 
     fun install() {
-        val knownResolution = resolveKnown940PlayerMethods()
-        val resolution = knownResolution ?: run {
-            ensureDexKitLoaded()
-            DexKitBridge.create(apkPath).use { bridge ->
-                if (!Process.is64Bit()) {
-                    bridge.setThreadNum(2)
-                    bridge.setMaxConcurrentQueries(1)
-                    Log.d("DexKit constrained for 32-bit process: threads=2; concurrentQueries=1")
-                }
-                resolvePlayerMethods(bridge)
-            }
+        val startedAt = SystemClock.elapsedRealtime()
+        // 命中缓存时只做反射还原，完全不触发 DexKit，避免每次启动都重新扫描整个 dex。
+        val cached = readCachedResolution()
+        if (cached != null) {
+            Log.d(
+                "player methods restored from dex cache in " +
+                    "${SystemClock.elapsedRealtime() - startedAt} ms; dex scan skipped",
+            )
+            installResolution(cached)
+            return
         }
+        val resolution = resolveKnown940PlayerMethods() ?: scanner.query { bridge ->
+            resolvePlayerMethods(bridge)
+        }.also {
+            Log.d("player methods resolved by dex scan in ${SystemClock.elapsedRealtime() - startedAt} ms")
+        }
+        cacheResolution(resolution)
         installResolution(resolution)
+    }
+
+    private fun readCachedResolution(): Resolution? = runCatching {
+        val seekMethod = requireCachedMethods(KEY_SEEK).single()
+        require(!Modifier.isStatic(seekMethod.modifiers))
+        val positionMethods = requireCachedMethods(KEY_POSITION)
+        require(positionMethods.isNotEmpty())
+        Resolution(
+            seekMethod = seekMethod,
+            positionMethods = positionMethods,
+            durationMethods = requireCachedMethods(KEY_DURATION),
+            stateMethods = requireCachedMethods(KEY_STATE),
+        )
+    }.onFailure {
+        Log.d("player methods not reusable from dex cache (${it.javaClass.simpleName}); rescanning")
+    }.getOrNull()
+
+    /** 没有缓存记录时返回空列表；有记录但已无法还原时抛出，让调用方整体重新扫描。 */
+    private fun requireCachedMethods(key: String): List<Method> {
+        val signatures = cache.read(SECTION, key) ?: return emptyList()
+        return signatures.resolveAll(classLoader) ?: error("cached $key methods no longer match the host")
+    }
+
+    private fun cacheResolution(resolution: Resolution) {
+        runCatching {
+            cache.write(SECTION, KEY_SEEK, listOf(DexMethodSignature.of(resolution.seekMethod)))
+            cache.write(SECTION, KEY_POSITION, resolution.positionMethods.map(DexMethodSignature::of))
+            cache.write(SECTION, KEY_DURATION, resolution.durationMethods.map(DexMethodSignature::of))
+            cache.write(SECTION, KEY_STATE, resolution.stateMethods.map(DexMethodSignature::of))
+        }.onFailure { Log.e("failed to cache player methods", it) }
     }
 
     private fun installResolution(resolution: Resolution) {
@@ -268,5 +303,11 @@ internal class PlayerHook(
         const val POLL_INTERVAL_MS = 500L
         const val KNOWN_940_PLAYER_CLASS = "Nk1.S"
         const val KNOWN_940_STATE_METHOD = "q"
+
+        const val SECTION = "player"
+        const val KEY_SEEK = "seek"
+        const val KEY_POSITION = "position"
+        const val KEY_DURATION = "duration"
+        const val KEY_STATE = "state"
     }
 }

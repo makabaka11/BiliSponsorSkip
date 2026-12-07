@@ -19,6 +19,27 @@ class ServerConnectionTest {
     }
 
     @Test
+    fun exposesAddressAAsDefaultAndAddressBAsFallback() {
+        assertEquals(listOf("地址 A（默认）", "地址 B"), ServerConnection.presets.keys.toList())
+        assertEquals("https://bsb.prts.cc", ServerConnection.DEFAULT_URL)
+        assertEquals(ServerConnection.DEFAULT_URL, ServerConnection.presets["地址 A（默认）"])
+        assertEquals("https://bsb.mugendaimewtype.com", ServerConnection.presets["地址 B"])
+    }
+
+    @Test
+    fun migratesRetiredPresetsToTheDefaultAddress() {
+        listOf("https://www.bsbsb.top", "https://bsbsb.cc", "https://bsbsb.cc/", "http://103.236.70.57:9876")
+            .forEach { retired ->
+                assertTrue(retired, ServerConnection.isRetiredPreset(retired))
+                assertEquals(ServerConnection.DEFAULT_URL, ServerConnection.resolve(retired))
+            }
+        assertEquals("https://example.com/base", ServerConnection.resolve(" https://example.com/base/ "))
+        assertEquals(ServerConnection.DEFAULT_URL, ServerConnection.resolve("example.com"))
+        assertFalse(ServerConnection.isRetiredPreset("https://bsb.prts.cc"))
+        assertEquals("https://bsb.prts.cc", ServerConnection.resolve("https://bsb.prts.cc"))
+    }
+
+    @Test
     fun measuresCompleteApiResponseAndRejectsHtmlErrorsAndRedirects() {
         withServer { server, base ->
             var code = 200

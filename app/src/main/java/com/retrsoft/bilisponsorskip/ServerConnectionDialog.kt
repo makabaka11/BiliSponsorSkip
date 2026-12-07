@@ -18,14 +18,14 @@ internal fun showServerConnectionDialog(activity: Activity, current: String, onS
         setPadding(padding, padding / 2, padding, padding / 2)
     }
     body.addView(TextView(activity).apply {
-        text = "选择官方地址或填写自定义服务器根地址。测试显示本机实际 HTTP API 请求耗时（含连接与响应），不自动切换服务器。"
+        text = "选择预置地址或填写自定义服务器根地址。测试显示本机实际 HTTP API 请求耗时（含连接与响应），不自动切换服务器。"
     })
     val input = EditText(activity).apply {
         inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         hint = "https://服务器 或 http://地址:端口"
         contentDescription = "服务器地址"
         setSingleLine(true)
-        setText(current)
+        setText(ServerConnection.resolve(current))
     }
     val status = TextView(activity)
     ServerConnection.presets.forEach { (name, url) ->
@@ -53,12 +53,17 @@ internal fun showServerConnectionDialog(activity: Activity, current: String, onS
         .setView(ScrollView(activity).apply { addView(body) })
         .setPositiveButton("保存", null)
         .setNegativeButton("取消", null)
-        .setNeutralButton("恢复主站", null)
+        .setNeutralButton("恢复默认地址", null)
         .create()
     dialog.setOnShowListener {
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { input.setText(ServerConnection.DEFAULT_URL) }
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
-            val normalized = ServerConnection.normalize(input.text.toString())
+            val raw = input.text.toString()
+            if (ServerConnection.isRetiredPreset(raw)) {
+                input.error = "该地址已停用，请改用地址 A 或地址 B"
+                return@setOnClickListener
+            }
+            val normalized = ServerConnection.normalize(raw)
             if (normalized == null) input.error = "请输入有效的 HTTP/HTTPS 根地址，不含账号、查询参数或片段"
             else {
                 onSave(normalized)
