@@ -58,6 +58,11 @@ internal class BiliSettingsEntryInjector(
             },
         )
         Log.d("Bili settings entry hook installed: $PREFERENCES_FRAGMENT_CLASS")
+        HookHealthRuntime.report(
+            HookHealthItem.SETTINGS_ENTRY_HOOK,
+            true,
+            PREFERENCES_FRAGMENT_CLASS,
+        )
     }
 
     private fun injectEntry(fragment: Any) {
@@ -168,6 +173,7 @@ private class EmbeddedSettingsDialog(
 ) {
     private val initial = settings.refresh()
     private var serverUrl = initial.serverUrl
+    private var cacheEpoch = initial.cacheEpoch
     private val colors = embeddedSettingsColors(isDarkDialogTheme(activity))
     private val switches = linkedMapOf<String, Switch>()
     private val categoryModes = initial.categoryModes.toMutableMap()
@@ -177,7 +183,10 @@ private class EmbeddedSettingsDialog(
     private lateinit var userIdInput: EditText
     private lateinit var remoteStatsText: TextView
     private lateinit var localStatsText: TextView
+    private lateinit var cacheStatsText: TextView
     private lateinit var versionSummaryText: TextView
+    private var cacheStatusClient: CacheStatusBroadcastClient? = null
+    private var hookHealthListener: ((HookHealthSnapshot) -> Unit)? = null
 
     fun show() {
         val body = LinearLayout(activity).apply {
@@ -185,15 +194,23 @@ private class EmbeddedSettingsDialog(
             setBackgroundColor(colors.surface)
             setPadding(activity.dp(20), activity.dp(8), activity.dp(20), activity.dp(12))
         }
+        body.addView(buildHookHealthRow())
         body.addView(info("当前使用内嵌设置，配置会保存在此 B 站客户端中。仅在确认框架可用且独立模块已安装时，才会打开完整设置页。"))
         body.addView(section("基本功能"))
         addSwitch(body, SettingsContract.KEY_ENABLED, "启用模块功能", "关闭后仅保留 Hook，不请求片段数据", initial.enabled)
         addSwitch(body, SettingsContract.KEY_NOTIFY_FOUND, "发现片段时提示", "打开含特殊片段的视频后显示 Toast", initial.notifyFound)
-        addSwitch(body, SettingsContract.KEY_NOTIFY_SKIPPED, "执行跳过后提示", "显示跳过的分类和时长", initial.notifySkipped)
+        addSwitch(body, SettingsContract.KEY_NOTIFY_SKIPPED, "执行跳过或静音后提示", "显示跳过/静音的分类和大致时长", initial.notifySkipped)
         addSwitch(body, SettingsContract.KEY_NOTIFY_FETCH_FAILURE, "请求失败时提示", "片段服务器暂时不可用时显示 Toast", initial.notifyFetchFailure)
         addSwitch(body, SettingsContract.KEY_SHOW_TITLE_LABEL, "在标题前显示片段标签", "按已启用的片段分类显示彩色标签", initial.showTitleLabel)
         addSwitch(body, SettingsContract.KEY_SHOW_PROGRESS_MARKERS, "在进度条标记片段", "使用分类颜色标出特殊片段所在区间", initial.showProgressMarkers)
         addSwitch(body, SettingsContract.KEY_SKIP_ON_SEEK, "快进到片段中间时仍跳过", "对应网页端的“快进到片段中间时仍然跳过”", initial.skipOnSeek)
+        addSwitch(
+            body,
+            SettingsContract.KEY_MUTE_SEGMENTS,
+            "允许片段静音而不是跳过",
+            "处理静音型片段：片段期间将播放器静音并继续播放，离开后恢复原音量；关闭后忽略这类片段",
+            initial.muteSegments,
+        )
         minimumDurationSpinner = spinner(MINIMUM_DURATION_LABELS).apply {
             setSelection(MINIMUM_DURATION_VALUES.indexOf(initial.minDurationSeconds).coerceAtLeast(0))
         }
@@ -207,6 +224,41 @@ private class EmbeddedSettingsDialog(
             }
         }
         body.addView(serverRow)
+
+        body.addView(section("缓存管理"))
+        addSwitch(
+            body,
+            SettingsContract.KEY_CACHE_ENABLED,
+            "启用缓存",
+            "启用缓存可以提高视频片段和标签的加载速度。关闭时会清除所有已存储的缓存数据。",
+            initial.cacheEnabled,
+        )
+        cacheStatsText = info("正在读取缓存状态…")
+        body.addView(cacheStatsText)
+        val refreshCache = Button(activity).apply {
+            text = "刷新缓存统计"
+            isAllCaps = false
+            setTextColor(colors.accent)
+            backgroundTintList = ColorStateList.valueOf(colors.popupSurface)
+            setOnClickListener { refreshCacheStats() }
+        }
+        body.addView(refreshCache, LinearLayout.LayoutParams(-1, activity.dp(48)))
+        val clearCache = Button(activity).apply {
+            text = "清除所有缓存"
+            isAllCaps = false
+            setTextColor(colors.accent)
+            backgroundTintList = ColorStateList.valueOf(colors.popupSurface)
+            setOnClickListener { confirmEmbeddedClearCaches() }
+        }
+        body.addView(clearCache, LinearLayout.LayoutParams(-1, activity.dp(48)))
+        switches.getValue(SettingsContract.KEY_CACHE_ENABLED).setOnCheckedChangeListener { _, checked ->
+            if (!checked) {
+                cacheStatsText.text = "缓存已关闭；保存后将清除当前客户端的片段缓存"
+            } else {
+                refreshCacheStats()
+            }
+        }
+
         body.addView(section("片段提交与投票"))
         addSwitch(
             body,
@@ -297,10 +349,206 @@ private class EmbeddedSettingsDialog(
             .setNegativeButton("取消", null)
             .setPositiveButton("保存") { _, _ -> save() }
             .create()
+        val statusClient = CacheStatusBroadcastClient(
+            activity.applicationContext,
+            setOf(activity.packageName),
+        ) { stats, pending ->
+            if (!dialog.isShowing || !::cacheStatsText.isInitialized) return@CacheStatusBroadcastClient
+            val enabled = switches[SettingsContract.KEY_CACHE_ENABLED]?.isChecked ?: true
+            cacheStatsText.text = when {
+                !enabled -> "缓存已关闭；保存后将清除当前客户端的片段缓存"
+                pending -> "正在读取缓存状态…"
+                else -> stats.summary()
+            }
+        }.also {
+            cacheStatusClient = it
+            it.start()
+        }
         dialog.setOnShowListener { styleDialogChrome(dialog) }
+        dialog.setOnDismissListener {
+            statusClient.stop()
+            if (cacheStatusClient === statusClient) cacheStatusClient = null
+            hookHealthListener?.let { HookHealthRuntime.current()?.removeListener(it) }
+            hookHealthListener = null
+        }
         dialog.show()
+        refreshCacheStats()
         loadStats()
         checkForUpdates()
+    }
+
+    private fun buildHookHealthRow(): LinearLayout {
+        val row = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        fun render(snapshot: HookHealthSnapshot?) {
+            row.removeAllViews()
+            val rate = snapshot?.let { "${it.percent}%" } ?: "--"
+            row.addView(actionRow("Hook 率统计　$rate", embeddedHookHealthSummary(snapshot)) {
+                showEmbeddedHookHealthDialog(snapshot)
+            })
+        }
+        val listener: (HookHealthSnapshot) -> Unit = { snapshot ->
+            activity.runOnUiThread {
+                if (!activity.isFinishing && !activity.isDestroyed) render(snapshot)
+            }
+        }
+        hookHealthListener = listener
+        HookHealthRuntime.current()?.addListener(listener)
+        render(HookHealthRuntime.current()?.snapshot())
+        return row
+    }
+
+    private fun embeddedHookHealthSummary(snapshot: HookHealthSnapshot?): String {
+        if (snapshot == null) return "暂无 Hook 状态上报"
+        val state = when {
+            snapshot.fullyHealthy -> "全部功能正常"
+            snapshot.failed > 0 -> "部分功能异常"
+            else -> "正在检查…"
+        }
+        val version = snapshot.hostVersionName.ifBlank { "未知版本" }
+        return "$state\n${hostDisplayName(snapshot.hostPackage)} $version"
+    }
+
+    private fun showEmbeddedHookHealthDialog(snapshot: HookHealthSnapshot?) {
+        val dark = isDarkColor(colors.surface)
+        val success = if (dark) 0xFF81C784.toInt() else 0xFF2E7D32.toInt()
+        val error = if (dark) 0xFFF2B8B5.toInt() else 0xFFB3261E.toInt()
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(colors.surface)
+            setPadding(activity.dp(20), activity.dp(4), activity.dp(20), activity.dp(12))
+        }
+        if (snapshot == null) {
+            content.addView(TextView(activity).apply {
+                text = "暂无 Hook 状态上报。请重新打开当前 B 站客户端后再进入内嵌设置。"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                setTextColor(colors.primaryText)
+            })
+        } else {
+            content.addView(TextView(activity).apply {
+                text = "${hostDisplayName(snapshot.hostPackage)} ${snapshot.hostVersionName}"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(colors.primaryText)
+            })
+            content.addView(TextView(activity).apply {
+                text = "${snapshot.percent}% · ${snapshot.passed}/${snapshot.total} 项通过" +
+                    when {
+                        snapshot.fullyHealthy -> " · 全部功能正常"
+                        snapshot.pending > 0 -> " · ${snapshot.pending} 项检查中"
+                        else -> " · ${snapshot.failed} 项失败"
+                    }
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(if (snapshot.fullyHealthy) success else if (snapshot.failed > 0 || snapshot.pending > 0) error else colors.accent)
+                setPadding(0, activity.dp(4), 0, activity.dp(10))
+            })
+            HookHealthGroup.entries.forEach { group ->
+                val items = snapshot.itemsIn(group)
+                if (items.isEmpty()) return@forEach
+                content.addView(TextView(activity).apply {
+                    text = group.title
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    setTypeface(typeface, Typeface.BOLD)
+                    setTextColor(colors.accent)
+                    setPadding(0, activity.dp(12), 0, activity.dp(4))
+                })
+                items.forEach { item ->
+                    val row = LinearLayout(activity).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, activity.dp(7), 0, activity.dp(7))
+                    }
+                    val texts = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                    texts.addView(TextView(activity).apply {
+                        text = item.definition.title
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                        setTextColor(colors.primaryText)
+                    })
+                    texts.addView(TextView(activity).apply {
+                        text = item.definition.description
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                        setTextColor(colors.secondaryText)
+                        setPadding(0, activity.dp(2), 0, 0)
+                    })
+                    if (item.status == HookHealthStatus.FAILED && !item.detail.isNullOrBlank()) {
+                        texts.addView(TextView(activity).apply {
+                            text = item.detail
+                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                            setTextColor(error)
+                            setPadding(0, activity.dp(2), 0, 0)
+                        })
+                    }
+                    row.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+                    row.addView(TextView(activity).apply {
+                        text = item.status.symbol
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                        setTypeface(typeface, Typeface.BOLD)
+                        setTextColor(
+                            when (item.status) {
+                                HookHealthStatus.PASSED -> success
+                                HookHealthStatus.FAILED -> error
+                                HookHealthStatus.PENDING -> colors.secondaryText
+                            },
+                        )
+                        gravity = Gravity.END or Gravity.CENTER_VERTICAL
+                        minWidth = activity.dp(40)
+                        contentDescription = item.status.label
+                    })
+                    content.addView(row)
+                }
+            }
+            content.addView(TextView(activity).apply {
+                text = "仅统计 Hook 与播放器接口的真实安装结果，100% 代表原则上功能全部正常。"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(colors.secondaryText)
+                setPadding(0, activity.dp(12), 0, 0)
+            })
+        }
+        val dialog = AlertDialog.Builder(activity)
+            .setTitle("Hook 率统计")
+            .setView(ScrollView(activity).apply {
+                setBackgroundColor(colors.surface)
+                addView(content)
+            })
+            .setPositiveButton("关闭", null)
+            .create()
+        dialog.setOnShowListener { styleDialogChrome(dialog) }
+        dialog.show()
+    }
+
+    private fun refreshCacheStats() {
+        if (!::cacheStatsText.isInitialized) return
+        if (!switch(SettingsContract.KEY_CACHE_ENABLED)) {
+            cacheStatsText.text = "缓存已关闭；保存后将清除当前客户端的片段缓存"
+            return
+        }
+        val client = cacheStatusClient
+        if (client == null) {
+            cacheStatsText.text = "正在启动缓存状态监听…"
+            return
+        }
+        cacheStatsText.text = "正在读取缓存状态…"
+        client.request()
+    }
+
+    private fun confirmEmbeddedClearCaches() {
+        val confirm = AlertDialog.Builder(activity)
+            .setTitle("清除所有缓存")
+            .setMessage("确定要清除片段响应缓存吗？此操作不可撤销。当前客户端会立即清除，保存设置后其他客户端也会同步清除。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("清除", null)
+            .create()
+        confirm.setOnShowListener {
+            styleDialogChrome(confirm)
+            confirm.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                cacheEpoch = nextCacheEpoch(cacheEpoch)
+                cacheStatsText.text = "正在清除当前客户端的片段缓存…"
+                cacheStatusClient?.clear()
+                Toast.makeText(activity, "已清除片段响应缓存；保存设置后同步到其他客户端", Toast.LENGTH_SHORT).show()
+                confirm.dismiss()
+            }
+        }
+        confirm.show()
     }
 
     private fun save() {
@@ -327,10 +575,13 @@ private class EmbeddedSettingsDialog(
                 showTitleLabel = switch(SettingsContract.KEY_SHOW_TITLE_LABEL),
                 showProgressMarkers = switch(SettingsContract.KEY_SHOW_PROGRESS_MARKERS),
                 skipOnSeek = switch(SettingsContract.KEY_SKIP_ON_SEEK),
+                muteSegments = switch(SettingsContract.KEY_MUTE_SEGMENTS),
                 minDurationSeconds = MINIMUM_DURATION_VALUES[
                     minimumDurationSpinner.selectedItemPosition.coerceIn(MINIMUM_DURATION_VALUES.indices)
                 ],
                 showSubmissionButton = switch(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON),
+                cacheEnabled = switch(SettingsContract.KEY_CACHE_ENABLED),
+                cacheEpoch = cacheEpoch,
                 username = username,
                 userId = userId,
                 categoryModes = categoryModes.toMap(),
@@ -594,6 +845,7 @@ private class EmbeddedSettingsDialog(
         "filler" -> "对理解主题非必需的离题内容"
         "padding" -> "黑屏或与主体无关的填充画面"
         "music_offtopic" -> "音乐视频中的非音乐部分"
+        "jumpscare" -> "突发大音量、跳脸、恐怖音效及意外惊吓"
         else -> category
     }
 
@@ -660,7 +912,7 @@ private class EmbeddedSettingsSpinnerAdapter(
 
 private fun Activity.dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
-private fun isDarkDialogTheme(context: Context): Boolean {
+internal fun isDarkDialogTheme(context: Context): Boolean {
     val value = TypedValue()
     if (context.theme.resolveAttribute(android.R.attr.colorBackground, value, true)) {
         return isDarkColor(value.data)

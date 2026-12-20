@@ -11,6 +11,7 @@ internal object CategoryColors {
         "music_offtopic" to (0xFF9900 to 0xA6634A),
         "filler" to (0x7300FF to 0x2E0066),
         "padding" to (0x222222 to 0x111111),
+        "jumpscare" to (0xE53935 to 0x8E2424),
     )
 
     fun normalize(value: String?): String? {

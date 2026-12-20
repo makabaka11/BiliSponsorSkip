@@ -1,6 +1,7 @@
 package com.retrsoft.bilisponsorskip
 
 import android.app.AndroidAppHelper
+import android.app.Application
 import android.content.ComponentName
 import android.content.Intent
 import android.os.Handler
@@ -15,9 +16,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 internal class SkipController(
+    private val application: Application,
     private val settings: SettingsRepository,
     private val client: SponsorBlockClient = SponsorBlockClient { settings.current.serverUrl },
     private val localStatsStore: LocalSkipStatsStore,
+    private val responseCache: SegmentResponseCache,
 ) {
     data class VideoKey(val bvid: String, val cid: String)
 
@@ -33,12 +36,17 @@ internal class SkipController(
         val userId: String,
     )
 
+    private data class VideoSegments(
+        val segments: List<SponsorBlockClient.Segment>,
+        val expiresAt: Long,
+    )
+
     private val executor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "BiliSponsorSkip-network").apply { isDaemon = true }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
     private val activeVideo = AtomicReference<VideoKey?>()
-    private val segmentCache = ConcurrentHashMap<VideoKey, List<SponsorBlockClient.Segment>>()
+    private val segmentCache = ConcurrentHashMap<VideoKey, VideoSegments>()
     private val loading = ConcurrentHashMap.newKeySet<VideoKey>()
     private val retryAfter = ConcurrentHashMap<VideoKey, Long>()
     private val notifiedVideos = ConcurrentHashMap.newKeySet<VideoKey>()
@@ -48,6 +56,8 @@ internal class SkipController(
     private val uiStateListeners = CopyOnWriteArraySet<() -> Unit>()
     private val uiNotificationScheduled = AtomicBoolean(false)
     private val skipGuard = SegmentSkipGuard()
+    private val muteGuard = SegmentSkipGuard()
+    private val playbackMute = PlaybackMuteGuard()
 
     @Volatile
     private var playerHookReady = false
@@ -84,14 +94,32 @@ internal class SkipController(
 
     @Volatile
     private var configuredServer = settings.current.serverUrl
+    @Volatile
+    private var appliedCacheEpoch = settings.current.cacheEpoch
+    @Volatile
+    private var cacheEnabled = settings.current.cacheEnabled
 
     init {
+        if (!cacheEnabled) responseCache.clear()
         settings.onSettingsChanged = {
-            if (configuredServer != settings.current.serverUrl) {
-                configuredServer = settings.current.serverUrl
+            val updated = settings.current
+            val serverChanged = configuredServer != updated.serverUrl
+            val epochChanged = appliedCacheEpoch != updated.cacheEpoch
+            val cacheJustDisabled = cacheEnabled && !updated.cacheEnabled
+            cacheEnabled = updated.cacheEnabled
+            if (serverChanged || epochChanged || cacheJustDisabled) {
+                configuredServer = updated.serverUrl
+                appliedCacheEpoch = updated.cacheEpoch
                 segmentCache.clear()
                 retryAfter.clear()
+                if (responseCache.serverUrl != updated.serverUrl || responseCache.epoch != updated.cacheEpoch) {
+                    responseCache.rebind(updated.serverUrl, updated.cacheEpoch)
+                } else {
+                    responseCache.clear()
+                }
+                restoreMutedPlayback("缓存或服务器设置已变更")
             }
+            if (!updated.muteSegments) restoreMutedPlayback("静音片段设置已关闭")
             notifyUiStateChanged()
         }
     }
@@ -118,27 +146,38 @@ internal class SkipController(
         if (reportedSettings.add(settingsSignature)) Log.d("settings refreshed: $settingsSignature")
         if (!preferences.enabled) return
         val next = VideoKey(bvid.trim(), cid.trim())
-        if (activeVideo.getAndSet(next) != next) {
+        if (activeVideo.get() != next) {
+            restoreMutedPlayback("视频已切换")
+            if (!preferences.cacheEnabled) segmentCache.clear()
+            activeVideo.set(next)
             durationMs = 0
             currentPositionMs = 0
             lastCheckAt = 0L
             lastCheckedPositionMs = null
             suppressUntil = 0L
             skipGuard.clear()
+            muteGuard.clear()
             clearManualSkipNotice()
             Log.d("video changed: ${next.bvid}+${next.cid}")
             notifyUiStateChanged()
         }
-        val cached = segmentCache[next]
+        val cached = cachedSegments(next)
         if (cached == null) ensureLoaded(next) else notifySegmentsFound(next, cached, preferences)
     }
 
     fun bindPlayer(player: Any, fallbackSeekMethod: Method) {
+        val previous = playerRef?.get()
+        if (previous != null && previous !== player) {
+            restoreMutedPlayback("播放器实例已更换")
+            muteGuard.clear()
+        }
         playerRef = WeakReference(player)
         seekMethod = fallbackSeekMethod
     }
 
     fun clearVideo(reason: String) {
+        restoreMutedPlayback("视频已清空：$reason")
+        muteGuard.clear()
         val previous = activeVideo.getAndSet(null) ?: return
         durationMs = 0
         currentPositionMs = 0
@@ -170,14 +209,14 @@ internal class SkipController(
         val video = activeVideo.get()
         val preferences = settings.current
         val segments = if (video != null && preferences.enabled) {
-            segmentCache[video]?.activeBy(preferences).orEmpty()
+            cachedSegments(video)?.activeBy(preferences).orEmpty()
         } else {
             emptyList()
         }
         return UiSnapshot(
             video = video,
             segments = segments,
-            allSegments = if (video != null && preferences.enabled) segmentCache[video].orEmpty() else emptyList(),
+            allSegments = if (video != null && preferences.enabled) cachedSegments(video).orEmpty() else emptyList(),
             durationMs = durationMs,
             currentPositionMs = currentPositionMs,
             showTitleLabel = preferences.enabled && preferences.showTitleLabel,
@@ -242,11 +281,12 @@ internal class SkipController(
         executor.execute {
             val result = client.vote(segment.uuid, preferences.userId, type)
             if (result.successful) {
-                segmentCache.computeIfPresent(key) { _, segments ->
-                    segments.map {
+                segmentCache.computeIfPresent(key) { _, cached ->
+                    cached.copy(segments = cached.segments.map {
                         if (it.uuid == segment.uuid) it.copy(votes = it.votes + if (type == 1) 1 else -1) else it
-                    }
+                    })
                 }
+                responseCache.remove(SponsorBlockClient.hashPrefix(key.bvid))
                 notifyUiStateChanged()
             }
             mainHandler.post { callback(result) }
@@ -261,13 +301,13 @@ internal class SkipController(
         }
         executor.execute {
             val requestedServer = settings.current.serverUrl
-            val result = client.getSponsorSegments(key.bvid, key.cid)
+            val result = fetchSponsorSegments(key, bypassCache = true)
             if (requestedServer != settings.current.serverUrl) {
                 mainHandler.post { callback(SponsorBlockClient.Result.Failure(false, "刷新期间服务器已切换，请重试")) }
                 return@execute
             }
             if (result is SponsorBlockClient.Result.Success) {
-                segmentCache[key] = result.segments
+                storeSegments(key, result.segments)
                 retryAfter.remove(key)
                 Log.d("refreshed ${result.segments.size} special segment(s) for ${key.bvid}+${key.cid}")
                 notifyUiStateChanged()
@@ -302,6 +342,7 @@ internal class SkipController(
         if (positionMs < 0) return
         currentPositionMs = positionMs
         skipGuard.observe(positionMs)
+        muteGuard.observe(positionMs)
         val now = System.currentTimeMillis()
         lastPositionAt = now
         if (now < suppressUntil || now - lastCheckAt < CHECK_INTERVAL_MS) return
@@ -312,76 +353,137 @@ internal class SkipController(
 
         val key = activeVideo.get() ?: return
         val preferences = settings.current
-        if (!preferences.enabled) return
-        val segments = segmentCache[key]?.activeBy(preferences) ?: run {
+        if (!preferences.enabled) {
+            restoreMutedPlayback("模块已关闭")
+            return
+        }
+        val segments = cachedSegments(key)?.activeBy(preferences) ?: run {
+            restoreMutedPlayback("片段数据不可用")
             ensureLoaded(key)
             return
         }
-        val segment = segments.firstOrNull {
-            preferences.categoryMode(it.category) == CategoryMode.AUTO_SKIP &&
+        val autoSkipSegment = segments.firstOrNull {
+            it.actionType == SponsorBlockClient.ACTION_SKIP &&
+                preferences.categoryMode(it.category) == CategoryMode.AUTO_SKIP &&
                 positionMs >= it.startMs && positionMs < it.endMs
         }
-        val enteredContinuously = segmentEnteredContinuously(
-            previousPositionMs = previousCheckedPositionMs,
-            currentPositionMs = positionMs,
-            segmentStartMs = segment?.startMs,
-            elapsedMs = elapsedSincePreviousCheckMs,
-        )
-        if (segment == null) {
-            val manualSegment = segments.firstOrNull {
-                preferences.categoryMode(it.category) == CategoryMode.MANUAL_SKIP &&
-                    positionMs >= it.startMs && positionMs < it.endMs
-            }
-            val manualSegmentEnteredContinuously = segmentEnteredContinuously(
+        if (autoSkipSegment != null) {
+            clearManualSkipNotice()
+            restoreMutedPlayback("进入自动跳过片段")
+            val enteredContinuously = segmentEnteredContinuously(
                 previousPositionMs = previousCheckedPositionMs,
                 currentPositionMs = positionMs,
-                segmentStartMs = manualSegment?.startMs,
+                segmentStartMs = autoSkipSegment.startMs,
                 elapsedMs = elapsedSincePreviousCheckMs,
             )
-            val noticeAlreadyActive = manualSegment != null &&
-                activeManualNoticeKey == manualNoticeKey(key, manualSegment)
-            if (manualSegment == null || !shouldPresentManualSkipNotice(
+            if (!shouldAutoSkipSegment(
                     skipOnSeek = preferences.skipOnSeek,
                     positionMs = positionMs,
-                    segmentStartMs = manualSegment.startMs,
-                    noticeAlreadyActive = noticeAlreadyActive,
-                    enteredContinuously = manualSegmentEnteredContinuously,
+                    segmentStartMs = autoSkipSegment.startMs,
+                    enteredContinuously = enteredContinuously,
                 )
-            ) {
-                clearManualSkipNotice()
-            } else {
-                showManualSkipNotice(key, manualSegment)
+            ) return
+            val player = playerRef?.get() ?: run {
+                reportPlayerFailure("播放器实例", detail = "已进入片段，但播放器引用为空")
+                return
             }
-            return
-        }
-        clearManualSkipNotice()
-        if (!shouldAutoSkipSegment(
-                skipOnSeek = preferences.skipOnSeek,
-                positionMs = positionMs,
-                segmentStartMs = segment.startMs,
-                enteredContinuously = enteredContinuously,
-            )
-        ) return
-        val player = playerRef?.get() ?: run {
-            reportPlayerFailure("播放器实例", detail = "已进入片段，但播放器引用为空")
+            if (!skipGuard.tryAcquire(autoSkipSegment.uuid, autoSkipSegment.startMs, autoSkipSegment.endMs)) return
+            // Set the cooldown before invoking the player: seek may synchronously report progress.
+            suppressUntil = now + SEEK_COOLDOWN_MS
+            if (seek(player, autoSkipSegment.endMs, autoSkipSegment)) {
+                suppressUntil = now + SEEK_COOLDOWN_MS
+                Log.d("skipped ${autoSkipSegment.startMs}..${autoSkipSegment.endMs} (${autoSkipSegment.uuid})")
+                recordLocalSkip((autoSkipSegment.endMs - positionMs).coerceAtLeast(0))
+                if (preferences.notifySkipped) {
+                    val durationSeconds = ((autoSkipSegment.endMs - autoSkipSegment.startMs) / 1000.0).toInt().coerceAtLeast(1)
+                    showToast("已跳过：${autoSkipSegment.category.categoryLabel()}（约 ${durationSeconds} 秒）")
+                }
+            }
             return
         }
 
-        if (!skipGuard.tryAcquire(segment.uuid, segment.startMs, segment.endMs)) return
-        // Set the cooldown before invoking the player: seek may synchronously report progress.
-        suppressUntil = now + SEEK_COOLDOWN_MS
-        if (seek(player, segment.endMs, segment)) {
-            suppressUntil = now + SEEK_COOLDOWN_MS
-            Log.d("skipped ${segment.startMs}..${segment.endMs} (${segment.uuid})")
-            recordLocalSkip((segment.endMs - positionMs).coerceAtLeast(0))
-            if (preferences.notifySkipped) {
-                val durationSeconds = ((segment.endMs - segment.startMs) / 1000.0).toInt().coerceAtLeast(1)
-                showToast("已跳过：${segment.category.categoryLabel()}（约 ${durationSeconds} 秒）")
+        val autoMuteSegment = segments.firstOrNull {
+            it.actionType == SponsorBlockClient.ACTION_MUTE &&
+                preferences.categoryMode(it.category) == CategoryMode.AUTO_SKIP &&
+                positionMs >= it.startMs && positionMs < it.endMs
+        }
+        if (autoMuteSegment != null) {
+            clearManualSkipNotice()
+            val player = playerRef?.get()
+            val visitKey = muteVisitKey(key, autoMuteSegment)
+            if (player == null) {
+                restoreMutedPlayback("播放器引用为空")
+                reportPlayerFailure("播放器实例", detail = "已进入静音片段，但播放器引用为空")
+                return
             }
+            if (playbackMute.isHolding(player, visitKey)) return
+            val enteredContinuously = segmentEnteredContinuously(
+                previousPositionMs = previousCheckedPositionMs,
+                currentPositionMs = positionMs,
+                segmentStartMs = autoMuteSegment.startMs,
+                elapsedMs = elapsedSincePreviousCheckMs,
+            )
+            if (!shouldAutoSkipSegment(
+                    skipOnSeek = preferences.skipOnSeek,
+                    positionMs = positionMs,
+                    segmentStartMs = autoMuteSegment.startMs,
+                    enteredContinuously = enteredContinuously,
+                )
+            ) return
+            if (!muteGuard.tryAcquire(autoMuteSegment.uuid, autoMuteSegment.startMs, autoMuteSegment.endMs)) return
+            if (playbackMute.mute(player, visitKey)) {
+                Log.d("muted ${autoMuteSegment.startMs}..${autoMuteSegment.endMs} (${autoMuteSegment.uuid})")
+                if (preferences.notifySkipped) {
+                    val durationSeconds = ((autoMuteSegment.endMs - autoMuteSegment.startMs) / 1000.0)
+                        .toInt().coerceAtLeast(1)
+                    showToast("已静音：${autoMuteSegment.category.categoryLabel()}（约 ${durationSeconds} 秒）")
+                }
+            } else {
+                reportPlayerFailure("静音", detail = "当前播放器未提供可用的音量接口或设置音量失败")
+            }
+            return
+        }
+
+        restoreMutedPlayback("离开静音片段")
+        val manualSegment = segments.firstOrNull {
+            preferences.categoryMode(it.category) == CategoryMode.MANUAL_SKIP &&
+                positionMs >= it.startMs && positionMs < it.endMs
+        }
+        val manualSegmentEnteredContinuously = segmentEnteredContinuously(
+            previousPositionMs = previousCheckedPositionMs,
+            currentPositionMs = positionMs,
+            segmentStartMs = manualSegment?.startMs,
+            elapsedMs = elapsedSincePreviousCheckMs,
+        )
+        val noticeAlreadyActive = manualSegment != null &&
+            activeManualNoticeKey == manualNoticeKey(key, manualSegment)
+        if (manualSegment == null || !shouldPresentManualSkipNotice(
+                skipOnSeek = preferences.skipOnSeek,
+                positionMs = positionMs,
+                segmentStartMs = manualSegment.startMs,
+                noticeAlreadyActive = noticeAlreadyActive,
+                enteredContinuously = manualSegmentEnteredContinuously,
+            )
+        ) {
+            clearManualSkipNotice()
+        } else {
+            showManualSegmentNotice(key, manualSegment)
         }
     }
 
-    private fun showManualSkipNotice(
+    private fun restoreMutedPlayback(reason: String) {
+        if (playbackMute.activeVisitKey() == null) return
+        if (playbackMute.restore()) {
+            Log.d("unmuted playback ($reason)")
+        } else {
+            reportPlayerFailure("恢复音量", detail = "无法恢复静音前的播放器音量（$reason）")
+        }
+    }
+
+    private fun muteVisitKey(key: VideoKey, segment: SponsorBlockClient.Segment): String =
+        "${key.bvid}:${key.cid}:${segment.actionType}:${segment.uuid}:${segment.startMs}:${segment.endMs}"
+
+    private fun showManualSegmentNotice(
         key: VideoKey,
         segment: SponsorBlockClient.Segment,
     ) {
@@ -389,25 +491,29 @@ internal class SkipController(
         if (activeManualNoticeKey == noticeKey) return
         clearManualSkipNotice()
         activeManualNoticeKey = noticeKey
+        val label = segment.category.categoryLabel()
+        val isMute = segment.actionType == SponsorBlockClient.ACTION_MUTE
         val shown = playerNotice?.showAction(
-            message = "${segment.category.categoryLabel()}片段",
-            actionText = "跳过",
+            message = if (isMute) "要静音${label}片段吗？" else "${label}片段",
+            actionText = if (isMute) "静音" else "跳过",
             // PlayerToast measures duration using wall-clock time, while segment bounds use
             // playback time. Its 100000 ms sentinel disables native auto-expiry; the controller
             // still dismisses the notice as soon as playback leaves this segment.
             durationMs = PERSISTENT_PLAYER_NOTICE_DURATION_MS,
-            onAction = { skipManualSegment(key, segment) },
+            onAction = {
+                if (isMute) muteManualSegment(key, segment) else skipManualSegment(key, segment)
+            },
             onDismiss = {},
         ) == true
         if (shown) {
             Log.d(
-                "manual skip notice shown for ${segment.startMs}..${segment.endMs}; " +
+                "manual ${segment.actionType} notice shown for ${segment.startMs}..${segment.endMs}; " +
                     "lifetime=until-segment-exit",
             )
         }
         if (!shown) {
-            Log.e("interactive player notice unavailable for manual segment: ${segment.category}")
-            showToast("检测到可手动跳过的${segment.category.categoryLabel()}片段")
+            Log.e("interactive player notice unavailable for manual segment: ${segment.category}/${segment.actionType}")
+            showToast(if (isMute) "检测到可手动静音的${label}片段" else "检测到可手动跳过的${label}片段")
         }
     }
 
@@ -419,6 +525,7 @@ internal class SkipController(
                 return@post
             }
             val position = currentPositionMs
+            restoreMutedPlayback("手动跳过")
             if (!skipGuard.tryAcquire(segment.uuid, segment.startMs, segment.endMs)) return@post
             suppressUntil = System.currentTimeMillis() + SEEK_COOLDOWN_MS
             if (seek(player, segment.endMs, segment)) {
@@ -434,6 +541,33 @@ internal class SkipController(
         }
     }
 
+    private fun muteManualSegment(key: VideoKey, segment: SponsorBlockClient.Segment) {
+        mainHandler.post {
+            if (activeVideo.get() != key || currentPositionMs !in segment.startMs until segment.endMs) return@post
+            if (!settings.current.muteSegments || !settings.current.enabled) return@post
+            val player = playerRef?.get() ?: run {
+                reportPlayerFailure("播放器实例", detail = "手动静音时播放器引用为空")
+                return@post
+            }
+            val visitKey = muteVisitKey(key, segment)
+            if (playbackMute.isHolding(player, visitKey)) {
+                activeManualNoticeKey = null
+                return@post
+            }
+            if (!muteGuard.tryAcquire(segment.uuid, segment.startMs, segment.endMs)) return@post
+            if (playbackMute.mute(player, visitKey)) {
+                Log.d("manually muted ${segment.startMs}..${segment.endMs} (${segment.uuid})")
+                if (settings.current.notifySkipped) {
+                    val durationSeconds = ((segment.endMs - segment.startMs) / 1000.0).toInt().coerceAtLeast(1)
+                    showToast("已手动静音：${segment.category.categoryLabel()}（约 ${durationSeconds} 秒）")
+                }
+            } else {
+                reportPlayerFailure("静音", detail = "手动静音失败：当前播放器未提供可用的音量接口或设置音量失败")
+            }
+            activeManualNoticeKey = null
+        }
+    }
+
     private fun clearManualSkipNotice() {
         if (activeManualNoticeKey == null) return
         activeManualNoticeKey = null
@@ -441,11 +575,92 @@ internal class SkipController(
     }
 
     private fun manualNoticeKey(key: VideoKey, segment: SponsorBlockClient.Segment): String =
-        "${key.bvid}:${key.cid}:${segment.uuid}:${segment.startMs}:${segment.endMs}"
+        "${key.bvid}:${key.cid}:${segment.actionType}:${segment.uuid}:${segment.startMs}:${segment.endMs}"
 
-    private fun ensureLoaded(key: VideoKey) {
-        if (System.currentTimeMillis() < (retryAfter[key] ?: 0L)) return
-        if (segmentCache.containsKey(key) || !loading.add(key)) return
+    private fun cachedSegments(key: VideoKey): List<SponsorBlockClient.Segment>? {
+        val cached = segmentCache[key] ?: return null
+        if (System.currentTimeMillis() < cached.expiresAt) return cached.segments
+        segmentCache.remove(key, cached)
+        return null
+    }
+
+    private fun storeSegments(key: VideoKey, segments: List<SponsorBlockClient.Segment>) {
+        segmentCache[key] = VideoSegments(segments, System.currentTimeMillis() + SegmentResponseCache.TTL_MS)
+    }
+
+    fun clearSegmentCaches() {
+        segmentCache.clear()
+        responseCache.clear()
+        restoreMutedPlayback("片段缓存已清除")
+        notifyUiStateChanged()
+        Log.d("segment caches cleared for ${application.packageName} (epoch=${settings.current.cacheEpoch})")
+    }
+
+    fun cacheStatusSnapshot(): HostCacheSnapshot {
+        val stats = responseCache.stats()
+        return HostCacheSnapshot(
+            hostPackage = application.packageName,
+            enabled = settings.current.cacheEnabled,
+            entryCount = stats.entryCount,
+            sizeBytes = stats.sizeBytes,
+            maxEntries = stats.maxEntries,
+            maxSizeBytes = stats.maxSizeBytes,
+            dailyHits = stats.dailyHits,
+            dailyBytesRead = stats.dailyBytesRead,
+        )
+    }
+
+    fun publishCacheStatus(replyPackage: String) {
+        if (replyPackage != SettingsContract.MODULE_PACKAGE && replyPackage !in SettingsContract.TARGET_PACKAGES) return
+        val snapshot = cacheStatusSnapshot()
+        runCatching {
+            application.sendBroadcast(
+                Intent(SettingsContract.ACTION_CACHE_STATUS)
+                    .setPackage(replyPackage)
+                    .addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES)
+                    .putExtra(SettingsContract.EXTRA_CACHE_HOST_PACKAGE, snapshot.hostPackage)
+                    .putExtra(SettingsContract.EXTRA_CACHE_ENABLED, snapshot.enabled)
+                    .putExtra(SettingsContract.EXTRA_CACHE_ENTRIES, snapshot.entryCount)
+                    .putExtra(SettingsContract.EXTRA_CACHE_SIZE_BYTES, snapshot.sizeBytes)
+                    .putExtra(SettingsContract.EXTRA_CACHE_MAX_ENTRIES, snapshot.maxEntries)
+                    .putExtra(SettingsContract.EXTRA_CACHE_MAX_SIZE_BYTES, snapshot.maxSizeBytes)
+                    .putExtra(SettingsContract.EXTRA_CACHE_DAILY_HITS, snapshot.dailyHits)
+                    .putExtra(SettingsContract.EXTRA_CACHE_DAILY_BYTES_READ, snapshot.dailyBytesRead),
+            )
+        }.onFailure { Log.e("failed to publish segment cache status", it) }
+    }
+
+    private fun fetchSponsorSegments(key: VideoKey, bypassCache: Boolean): SponsorBlockClient.Result {
+        val preferences = settings.current
+        val requestedServer = preferences.serverUrl
+        val prefix = SponsorBlockClient.hashPrefix(key.bvid)
+        if (preferences.cacheEnabled && requestedServer == configuredServer && !bypassCache) {
+            responseCache.get(prefix, countAsHit = true)?.let { payload ->
+                val parsed = client.parsePayload(payload, key.bvid, key.cid)
+                if (parsed is SponsorBlockClient.Result.Success) {
+                    Log.d("segment response cache hit for ${key.bvid}+${key.cid} (prefix=$prefix)")
+                    return parsed
+                }
+                Log.e("discarding unreadable cached segment response for prefix=$prefix")
+                responseCache.remove(prefix)
+            }
+        }
+        return when (val raw = client.fetchRawSegments(key.bvid)) {
+            is SponsorBlockClient.RawResult.Response -> {
+                val current = settings.current
+                if (current.cacheEnabled && current.serverUrl == requestedServer && current.serverUrl == configuredServer) {
+                    responseCache.put(prefix, raw.payload)
+                }
+                client.parsePayload(raw.payload, key.bvid, key.cid)
+            }
+            is SponsorBlockClient.RawResult.Failure ->
+                SponsorBlockClient.Result.Failure(raw.retryable, raw.message)
+        }
+    }
+
+    private fun ensureLoaded(key: VideoKey, bypassCache: Boolean = false) {
+        if (!bypassCache && System.currentTimeMillis() < (retryAfter[key] ?: 0L)) return
+        if ((!bypassCache && cachedSegments(key) != null) || !loading.add(key)) return
         executor.execute {
             try {
                 val requestedServer = settings.current.serverUrl
@@ -453,7 +668,7 @@ internal class SkipController(
                 var result: SponsorBlockClient.Result
                 do {
                     attempt++
-                    result = client.getSponsorSegments(key.bvid, key.cid)
+                    result = fetchSponsorSegments(key, bypassCache)
                     if (result is SponsorBlockClient.Result.Failure && result.retryable && attempt < MAX_ATTEMPTS) {
                         Thread.sleep(RETRY_DELAY_MS * attempt)
                     }
@@ -463,7 +678,7 @@ internal class SkipController(
                 when (result) {
                     is SponsorBlockClient.Result.Success -> {
                         retryAfter.remove(key)
-                        segmentCache[key] = result.segments
+                        storeSegments(key, result.segments)
                         Log.d("loaded ${result.segments.size} special segment(s) for ${key.bvid}+${key.cid}")
                         notifySegmentsFound(key, result.segments, settings.current)
                         notifyUiStateChanged()
@@ -490,8 +705,9 @@ internal class SkipController(
     private fun reloadSegments(key: VideoKey) {
         segmentCache.remove(key)
         retryAfter.remove(key)
+        restoreMutedPlayback("刷新片段数据")
         notifyUiStateChanged()
-        ensureLoaded(key)
+        ensureLoaded(key, bypassCache = true)
     }
 
     private fun seek(player: Any, positionMs: Int, segment: SponsorBlockClient.Segment): Boolean {
@@ -613,13 +829,7 @@ internal class SkipController(
 
     private fun List<SponsorBlockClient.Segment>.activeBy(
         preferences: SettingsSnapshot,
-    ): List<SponsorBlockClient.Segment> {
-        val minimumMs = preferences.minDurationSeconds * 1000
-        return filter { segment ->
-            preferences.categoryMode(segment.category) != CategoryMode.DISABLED &&
-                segment.endMs - segment.startMs >= minimumMs
-        }
-    }
+    ): List<SponsorBlockClient.Segment> = filterActiveSegments(this, preferences)
 
     private companion object {
         const val CHECK_INTERVAL_MS = 750L
@@ -632,6 +842,23 @@ internal class SkipController(
         const val PERMANENT_FAILURE_COOLDOWN_MS = 5 * 60_000L
         const val DIAGNOSTIC_DELAY_MS = 8_000L
         const val MAX_DIAGNOSTIC_TEXT_LENGTH = 180
+    }
+}
+
+internal fun filterActiveSegments(
+    segments: List<SponsorBlockClient.Segment>,
+    preferences: SettingsSnapshot,
+): List<SponsorBlockClient.Segment> {
+    val minimumMs = preferences.minDurationSeconds * 1000
+    return segments.filter { segment ->
+        val actionEnabled = when (segment.actionType) {
+            SponsorBlockClient.ACTION_SKIP -> true
+            SponsorBlockClient.ACTION_MUTE -> preferences.muteSegments
+            else -> false
+        }
+        actionEnabled &&
+            preferences.categoryMode(segment.category) != CategoryMode.DISABLED &&
+            segment.endMs - segment.startMs >= minimumMs
     }
 }
 

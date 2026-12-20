@@ -89,7 +89,15 @@ internal class PlayerUiInjector(
     private fun installExpandableTitleHook() {
         val titleClass = runCatching {
             application.classLoader.loadClass(EXPANDABLE_TITLE_CLASS)
-        }.onFailure { Log.e("failed to resolve expandable video title", it) }.getOrNull() ?: return
+        }.onFailure { Log.e("failed to resolve expandable video title", it) }.getOrNull()
+        if (titleClass == null) {
+            HookHealthRuntime.report(
+                HookHealthItem.TITLE_TEXT_HOOK,
+                false,
+                "未找到可展开标题类 $EXPANDABLE_TITLE_CLASS",
+            )
+            return
+        }
         XposedBridge.hookAllMethods(titleClass, "setText", object : XC_MethodHook() {
             override fun beforeHookedMethod(param: MethodHookParam) {
                 if (suppressExpandableTitleHook || param.args.size < 2) return
@@ -105,6 +113,11 @@ internal class PlayerUiInjector(
                 if (!suppressExpandableTitleHook) requestImmediateRender()
             }
         })
+        HookHealthRuntime.report(
+            HookHealthItem.TITLE_TEXT_HOOK,
+            true,
+            "$EXPANDABLE_TITLE_CLASS.setText",
+        )
         Log.d("expandable title text hook installed")
     }
 

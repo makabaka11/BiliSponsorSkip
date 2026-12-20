@@ -2,56 +2,100 @@ package com.retrsoft.bilisponsorskip
 
 import android.content.Intent
 import android.content.SharedPreferences
-import android.content.Context
-import android.graphics.Color
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
-import android.os.SystemClock
-import android.graphics.Typeface
+import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
 import android.text.style.StyleSpan
-import android.text.InputType
+import android.view.Gravity
 import android.view.View
-import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.preference.EditTextPreference
-import androidx.preference.ListPreference
-import androidx.preference.Preference
-import androidx.preference.PreferenceCategory
-import androidx.preference.PreferenceFragmentCompat
-import androidx.preference.PreferenceManager
-import androidx.preference.PreferenceScreen
-import androidx.preference.PreferenceViewHolder
-import androidx.preference.SwitchPreferenceCompat
 import com.google.android.material.appbar.MaterialToolbar
+import com.google.android.material.button.MaterialButton
 import com.google.android.material.color.DynamicColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.google.android.material.progressindicator.CircularProgressIndicator
-import java.lang.ref.WeakReference
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.textfield.TextInputEditText
+import com.google.android.material.textfield.TextInputLayout
 import java.util.Locale
 
+/**
+ * Standalone module settings. Every visible control is a native Material 3 component from the
+ * Material Components library; the injected in-app menu keeps its separate host-style renderer.
+ */
 class SettingsActivity : AppCompatActivity() {
+    private lateinit var preferences: SharedPreferences
+    private lateinit var colors: MaterialSettingsPalette
+    private val switches = linkedMapOf<String, MaterialSwitch>()
+    private val switchDefaults = mapOf(
+        SettingsContract.KEY_ENABLED to true,
+        SettingsContract.KEY_NOTIFY_FOUND to true,
+        SettingsContract.KEY_NOTIFY_SKIPPED to true,
+        SettingsContract.KEY_NOTIFY_FETCH_FAILURE to false,
+        SettingsContract.KEY_SHOW_TITLE_LABEL to true,
+        SettingsContract.KEY_SHOW_PROGRESS_MARKERS to true,
+        SettingsContract.KEY_SKIP_ON_SEEK to true,
+        SettingsContract.KEY_MUTE_SEGMENTS to true,
+        SettingsContract.KEY_SHOW_SUBMISSION_BUTTON to false,
+        SettingsContract.KEY_CACHE_ENABLED to true,
+    )
+    private val categorySummaryViews = linkedMapOf<String, TextView>()
+    private var updatingUi = false
+
+    private lateinit var hookPercent: TextView
+    private lateinit var hookSummary: TextView
+    private lateinit var minDurationSummary: TextView
+    private lateinit var serverSummary: TextView
+    private lateinit var cacheStatsText: TextView
+    private lateinit var usernameSummary: TextView
+    private lateinit var userIdSummary: TextView
+    private lateinit var remoteStatsText: TextView
+    private lateinit var localStatsText: TextView
+    private lateinit var refreshButton: MaterialButton
+    private lateinit var versionSummary: TextView
+
     @Volatile
     private var userIdGenerationInProgress = false
+    @Volatile
+    private var remoteLoading = false
+    private var cacheClient: CacheStatusBroadcastClient? = null
+    private var hookHealthClient: HookHealthBroadcastClient? = null
+    private val liveHookSnapshots = linkedMapOf<String, HookHealthSnapshot>()
 
-    private val settingsChangeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
-        window?.decorView?.post {
-            if (key == SettingsContract.KEY_LOCAL_SKIP_COUNT || key == SettingsContract.KEY_LOCAL_SAVED_MS) {
-                settingsFragment()?.refreshLocalStats()
-            } else if (key?.startsWith(SettingsContract.KEY_LOCAL_STATS_SOURCE_PREFIX) == true) {
-                Unit
-            } else {
+    private val preferenceListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == null) return@OnSharedPreferenceChangeListener
+        when {
+            key.startsWith(SettingsContract.KEY_HOOK_HEALTH_PREFIX) -> refreshHookHealth()
+            key == SettingsContract.KEY_LOCAL_SKIP_COUNT ||
+                key == SettingsContract.KEY_LOCAL_SAVED_MS -> refreshLocalStats()
+            key.startsWith(SettingsContract.KEY_LOCAL_STATS_SOURCE_PREFIX) -> Unit
+            else -> {
                 pushSettingsToTargets()
-                if (key == SettingsContract.KEY_USER_ID) {
-                    settingsFragment()?.refreshUserId()
-                }
-                if (key?.startsWith("category_color_") == true || key?.startsWith("category_mode_") == true) {
-                    settingsFragment()?.refreshCategorySummaries()
+                when {
+                    key.startsWith("category_color_") || key.startsWith("category_mode_") ->
+                        refreshCategorySummaries()
+                    key == SettingsContract.KEY_USER_ID -> {
+                        refreshUserIdSummary()
+                        if (Identity.isValid(preferences.getString(key, "").orEmpty())) loadRemoteStats()
+                    }
+                    key == SettingsContract.KEY_USERNAME -> refreshUsernameSummary()
+                    key == SettingsContract.KEY_SERVER_URL -> refreshServerSummary()
+                    key == SettingsContract.KEY_MIN_DURATION -> refreshMinDurationSummary()
+                    key == SettingsContract.KEY_CACHE_ENABLED -> {
+                        syncSwitch(key)
+                        if (!preferences.getBoolean(key, true)) clearAllSegmentCaches()
+                        refreshCacheStatus()
+                    }
+                    key in switches.keys -> syncSwitch(key)
                 }
             }
         }
@@ -60,457 +104,669 @@ class SettingsActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         DynamicColors.applyToActivityIfAvailable(this)
         super.onCreate(savedInstanceState)
+        colors = materialSettingsPalette(this)
+        preferences = getSharedPreferences("${packageName}_preferences", MODE_PRIVATE)
         migrateCategoryModes()
         migrateServerAddress()
         ensureUserId()
+        setContentView(buildScreen())
+        refreshLocalStats()
+        loadRemoteStats()
+        preferences.registerOnSharedPreferenceChangeListener(preferenceListener)
+        pushSettingsToTargets()
+    }
 
-        val containerId = View.generateViewId()
+    override fun onStart() {
+        super.onStart()
+        val client = CacheStatusBroadcastClient(
+            applicationContext,
+            SettingsContract.TARGET_PACKAGES,
+        ) { stats, pending ->
+            if (!::cacheStatsText.isInitialized) return@CacheStatusBroadcastClient
+            val enabled = preferences.getBoolean(SettingsContract.KEY_CACHE_ENABLED, true)
+            cacheStatsText.text = when {
+                !enabled -> "缓存已关闭；片段响应不会保存到缓存"
+                pending -> "正在读取缓存状态…"
+                else -> stats.summary()
+            }
+        }.also {
+            cacheClient = it
+            it.start()
+        }
+        val healthClient = HookHealthBroadcastClient(applicationContext) { snapshot, raw ->
+            if (snapshot.hostPackage !in SettingsContract.TARGET_PACKAGES) return@HookHealthBroadcastClient
+            liveHookSnapshots[snapshot.hostPackage] = snapshot
+            preferences.edit().putString(SettingsContract.hookHealthKey(snapshot.hostPackage), raw).apply()
+            if (snapshot.pending > 0) {
+                window.decorView.postDelayed({ hookHealthClient?.request() }, 1_200L)
+            }
+        }.also {
+            hookHealthClient = it
+            it.start()
+            it.request()
+        }
+        refreshCacheStatus()
+        refreshHookHealth()
+    }
+
+    override fun onStop() {
+        cacheClient?.stop()
+        cacheClient = null
+        hookHealthClient?.stop()
+        hookHealthClient = null
+        liveHookSnapshots.clear()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        preferences.unregisterOnSharedPreferenceChangeListener(preferenceListener)
+        super.onDestroy()
+    }
+
+    private fun buildScreen(): View {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(colors.surface)
+        }
         val toolbar = MaterialToolbar(this).apply {
             title = getString(R.string.settings_title)
             subtitle = "播放器片段跳过、提交与投票"
             setTitleTextAppearance(this@SettingsActivity, com.google.android.material.R.style.TextAppearance_Material3_TitleLarge)
-            setBackgroundColor(Color.TRANSPARENT)
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
             elevation = 0f
         }
         ViewCompat.setOnApplyWindowInsetsListener(toolbar) { view, insets ->
             val topInset = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
             view.setPadding(view.paddingLeft, topInset, view.paddingRight, view.paddingBottom)
-            view.layoutParams = view.layoutParams.apply { height = dp(72) + topInset }
+            view.layoutParams = view.layoutParams.apply { height = colorDp(72) + topInset }
             insets
         }
-        val root = android.widget.LinearLayout(this).apply {
-            orientation = android.widget.LinearLayout.VERTICAL
-            setBackgroundColor(resolveThemeColor(com.google.android.material.R.attr.colorSurface))
-            addView(toolbar, android.widget.LinearLayout.LayoutParams(-1, dp(72)))
-            addView(FrameLayout(this@SettingsActivity).apply { id = containerId },
-                android.widget.LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(toolbar, LinearLayout.LayoutParams(-1, colorDp(72)))
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(colorDp(16), colorDp(4), colorDp(16), colorDp(32))
         }
-        setContentView(root)
-        if (savedInstanceState == null) {
-            supportFragmentManager.beginTransaction()
-                .replace(containerId, SettingsFragment())
-                .commit()
+        val scroll = ScrollView(this).apply {
+            isFillViewport = true
+            clipToPadding = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            addView(body)
         }
-
-        modulePreferences().registerOnSharedPreferenceChangeListener(settingsChangeListener)
-        pushSettingsToTargets()
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        buildHookHealthCard(body)
+        buildBasicSection(body)
+        buildServerSection(body)
+        buildCacheSection(body)
+        buildSubmissionSection(body)
+        buildDataSection(body)
+        buildCategorySection(body)
+        buildUsageAndAboutSections(body)
+        refreshHookHealth()
+        refreshCacheStatus()
+        return root
     }
 
-    override fun onDestroy() {
-        modulePreferences().unregisterOnSharedPreferenceChangeListener(settingsChangeListener)
-        super.onDestroy()
+    private fun buildHookHealthCard(body: LinearLayout) {
+        val card = materialCard(this, colors, clickable = true)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(colorDp(16), colorDp(16), colorDp(12), colorDp(16))
+        }
+        val texts = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        texts.addView(TextView(this).apply {
+            text = "Hook 率统计"
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium)
+            setTextColor(colors.onSurface)
+        })
+        hookSummary = TextView(this).apply {
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
+            setTextColor(colors.onSurfaceVariant)
+            setPadding(0, colorDp(4), 0, 0)
+        }
+        texts.addView(hookSummary)
+        content.addView(texts, LinearLayout.LayoutParams(0, -2, 1f))
+        hookPercent = TextView(this).apply {
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_HeadlineSmall)
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(colorDp(10), 0, colorDp(2), 0)
+        }
+        content.addView(hookPercent)
+        content.addView(TextView(this).apply {
+            text = "›"
+            textSize = 22f
+            setTextColor(colors.onSurfaceVariant)
+            setPadding(colorDp(8), 0, 0, 0)
+        })
+        card.addView(content)
+        card.setOnClickListener { showMaterialHookHealthDialog(this, currentHookHealthOverview()) }
+        body.addMaterialCard(card, 10)
     }
 
-    class SettingsFragment : PreferenceFragmentCompat() {
-        private val host get() = requireActivity() as SettingsActivity
-        private lateinit var dataCategory: RefreshPreferenceCategory
-        private lateinit var remoteStats: Preference
-        private lateinit var localStats: Preference
-        private lateinit var versionPreference: Preference
-        private var remoteLoading = false
-        private var remoteLoadingStartedAt = 0L
+    private fun buildBasicSection(body: LinearLayout) {
+        body.addView(materialSectionHeader(this, "基本功能"))
+        addToggle(body, SettingsContract.KEY_ENABLED, "启用模块功能", "关闭后仅保留 Hook，不请求片段数据", true)
+        addToggle(body, SettingsContract.KEY_NOTIFY_FOUND, "发现片段时提示", "打开含特殊片段的视频后显示 Toast", true)
+        addToggle(body, SettingsContract.KEY_NOTIFY_SKIPPED, "执行跳过或静音后提示", "显示跳过/静音的分类和大致时长", true)
+        addToggle(body, SettingsContract.KEY_NOTIFY_FETCH_FAILURE, "请求失败时提示", "片段服务器暂时不可用时显示 Toast", false)
+        addToggle(body, SettingsContract.KEY_SHOW_TITLE_LABEL, "在标题前显示片段标签", "按已启用的片段分类显示彩色标签", true)
+        addToggle(body, SettingsContract.KEY_SHOW_PROGRESS_MARKERS, "在进度条标记片段", "使用分类颜色标出特殊片段所在区间", true)
+        addToggle(body, SettingsContract.KEY_SKIP_ON_SEEK, "快进到片段中间时仍跳过", "对应网页端的“快进到片段中间时仍然跳过”", true)
+        addToggle(
+            body,
+            SettingsContract.KEY_MUTE_SEGMENTS,
+            "允许片段静音而不是跳过",
+            "处理静音型片段：片段期间将播放器静音并继续播放，离开后恢复原音量；关闭后忽略这类片段",
+            true,
+        )
+        val minDuration = materialSettingRow(this, "最短片段时长", "", colors)
+        minDurationSummary = minDuration.summary
+        minDuration.card.setOnClickListener { showMinDurationDialog() }
+        body.addMaterialCard(minDuration.card)
+        refreshMinDurationSummary()
+    }
 
-        override fun onCreatePreferences(savedInstanceState: Bundle?, rootKey: String?) {
-            preferenceScreen = createScreen()
-            refreshLocalStats()
-            loadRemoteStats()
-            checkForUpdates()
-        }
-
-        fun refreshCategorySummaries() {
-            val prefs = host.modulePreferences()
-            SettingsContract.CATEGORIES.forEach { category ->
-                val mode = CategoryMode.fromPersisted(prefs.getString(SettingsContract.categoryModeKey(category), null),
-                    SettingsContract.defaultCategoryMode(category))
-                val custom = CategoryColors.normalize(prefs.getString(SettingsContract.categoryColorKey(category), ""))
-                findPreference<Preference>(SettingsContract.categoryModeKey(category))?.summary =
-                    "${CATEGORY_BEHAVIOR_LABELS[mode.ordinal]} · ${custom ?: "默认颜色"}；${host.categorySummary(category)}"
-            }
-        }
-
-        override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
-            super.onViewCreated(view, savedInstanceState)
-            listView.setPadding(host.dp(8), 0, host.dp(8), host.dp(24))
-            listView.clipToPadding = false
-            listView.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-            setDivider(null)
-        }
-
-        private fun createScreen(): PreferenceScreen = preferenceManager.createPreferenceScreen(host).apply {
-            addPreference(category("基本功能"))
-            addPreference(toggle(SettingsContract.KEY_ENABLED, "启用模块功能", "关闭后仅保留 Hook，不请求片段数据", true))
-            addPreference(toggle(SettingsContract.KEY_NOTIFY_FOUND, "发现片段时提示", "打开含特殊片段的视频后显示 Toast", true))
-            addPreference(toggle(SettingsContract.KEY_NOTIFY_SKIPPED, "执行跳过后提示", "显示跳过的分类和时长", true))
-            addPreference(toggle(SettingsContract.KEY_NOTIFY_FETCH_FAILURE, "请求失败时提示", "片段服务器暂时不可用时显示 Toast", false))
-            addPreference(toggle(SettingsContract.KEY_SHOW_TITLE_LABEL, "在标题前显示片段标签", "按已启用的片段分类显示彩色标签", true))
-            addPreference(toggle(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, "在进度条标记片段", "使用分类颜色标出特殊片段所在区间", true))
-            addPreference(toggle(SettingsContract.KEY_SKIP_ON_SEEK, "快进到片段中间时仍跳过", "对应网页端的“快进到片段中间时仍然跳过”", true))
-            addPreference(ListPreference(host).apply {
-                key = SettingsContract.KEY_MIN_DURATION
-                title = "最短片段时长"
-                summary = "%s；更短的片段不会提示或跳过"
-                isIconSpaceReserved = false
-                widgetLayoutResource = R.layout.preference_widget_chevron
-                entries = arrayOf("不限制", "1 秒", "2 秒", "5 秒", "10 秒")
-                entryValues = arrayOf("0", "1", "2", "5", "10")
-                setDefaultValue("0")
-            })
-
-            addPreference(category("服务器连接"))
-            addPreference(Preference(host).apply {
-                title = "服务器连接"
-                isIconSpaceReserved = false
-                widgetLayoutResource = R.layout.preference_widget_chevron
-                fun refreshServer() {
-                    summary = ServerConnection.resolve(
-                        host.modulePreferences().getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).orEmpty(),
-                    )
-                }
-                refreshServer()
-                setOnPreferenceClickListener {
-                    showServerConnectionDialog(host, summary.toString()) { url ->
-                        host.modulePreferences().edit().putString(SettingsContract.KEY_SERVER_URL, url).apply()
-                        refreshServer()
-                        host.ensureUserId()
-                        loadRemoteStats()
-                    }
-                    true
-                }
-            })
-
-            addPreference(category("片段提交与投票"))
-            addPreference(toggle(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, "显示提交按钮",
-                "在视频播放器控制栏显示片段提交与投票入口", false))
-            addPreference(EditTextPreference(host).apply {
-                key = SettingsContract.KEY_USERNAME
-                title = "用户名"
-                isIconSpaceReserved = false
-                widgetLayoutResource = R.layout.preference_widget_edit
-                dialogTitle = "设置公开用户名"
-                dialogMessage = "该名称会绑定到本机的私有用户 ID，并显示在空降助手的用户信息中。"
-                summary = host.usernameSummary(host.modulePreferences().getString(key, "").orEmpty())
-                setOnBindEditTextListener {
-                    it.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-                    it.isSingleLine = true
-                }
-                setOnPreferenceChangeListener { preference, newValue ->
-                    val value = newValue?.toString()?.trim().orEmpty()
-                    if (value.isBlank()) {
-                        host.toast("用户名不能为空")
-                        false
-                    } else {
-                        val oldValue = host.modulePreferences().getString(key, "").orEmpty()
-                        preference.summary = host.usernameSummary(value)
-                        host.updateUsername(value, oldValue, preference as EditTextPreference)
-                        true
-                    }
-                }
-            })
-            addPreference(EditTextPreference(host).apply {
-                key = SettingsContract.KEY_USER_ID
-                title = "私有用户 ID（高级）"
-                isIconSpaceReserved = false
-                widgetLayoutResource = R.layout.preference_widget_edit
-                dialogTitle = "导入或更换私有用户 ID"
-                dialogMessage = "这是提交和投票使用的私有凭据，应像密码一样保密。至少 32 位，请勿填写用户名、账号或手机号。"
-                summary = host.userIdSummary(host.modulePreferences().getString(key, "").orEmpty())
-                setOnBindEditTextListener {
-                    it.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
-                }
-                setOnPreferenceChangeListener { preference, newValue ->
-                    val value = newValue?.toString()?.trim().orEmpty()
-                    if (!Identity.isValid(value)) {
-                        host.toast("私有用户 ID 至少需要 32 位")
-                        false
-                    } else {
-                        preference.summary = host.userIdSummary(value)
-                        true
-                    }
-                }
-            })
-            addPreference(info("私有用户 ID 默认在本机随机生成；日常只需设置上方的公开用户名。"))
-
-            dataCategory = RefreshPreferenceCategory(host) {
-                host.requestLocalStatsSync()
-                refreshLocalStats()
+    private fun buildServerSection(body: LinearLayout) {
+        body.addView(materialSectionHeader(this, "服务器连接"))
+        val serverRow = materialSettingRow(this, "服务器连接", "", colors)
+        serverSummary = serverRow.summary
+        serverRow.card.setOnClickListener {
+            showMaterialServerConnectionDialog(this, serverSummary.text.toString()) { url ->
+                preferences.edit().putString(SettingsContract.KEY_SERVER_URL, url).apply()
+                refreshServerSummary()
+                ensureUserId()
                 loadRemoteStats()
             }
-            addPreference(dataCategory)
-            remoteStats = info("正在加载您的贡献数据…")
-            localStats = info("")
-            addPreference(remoteStats)
-            addPreference(localStats)
-
-            addPreference(category("片段分类行为"))
-            addPreference(info("默认行为与原版浏览器插件一致；“手动跳过”会在进入片段时提供跳过按钮。"))
-            SettingsContract.CATEGORIES.forEach { name ->
-                addPreference(Preference(host).apply {
-                    key = SettingsContract.categoryModeKey(name)
-                    title = name.categoryLabel()
-                    isIconSpaceReserved = false
-                    widgetLayoutResource = R.layout.preference_widget_chevron
-                    fun refreshSummary() {
-                        val prefs = host.modulePreferences()
-                        val mode = CategoryMode.fromPersisted(prefs.getString(key, null), SettingsContract.defaultCategoryMode(name))
-                        val custom = CategoryColors.normalize(prefs.getString(SettingsContract.categoryColorKey(name), ""))
-                        summary = "${CATEGORY_BEHAVIOR_LABELS[mode.ordinal]} · ${custom ?: "默认颜色"}；${host.categorySummary(name)}"
-                    }
-                    refreshSummary()
-                    setOnPreferenceClickListener {
-                        val prefs = host.modulePreferences()
-                        showMaterialCategorySettings(host, name,
-                            CategoryMode.fromPersisted(prefs.getString(key, null), SettingsContract.defaultCategoryMode(name)),
-                            prefs.getString(SettingsContract.categoryColorKey(name), "")) { mode, color ->
-                            prefs.edit().putString(key, mode.persistedValue)
-                                .putString(SettingsContract.categoryColorKey(name), color.orEmpty()).apply()
-                            refreshSummary()
-                        }
-                        true
-                    }
-                })
-            }
-
-            addPreference(category("使用说明"))
-            addPreference(info("修改设置后重新打开视频即可生效。LSPosed 中需启用模块并勾选对应的 B 站客户端。"))
-            addPreference(category("关于"))
-            versionPreference = link(
-                "版本",
-                host.installedVersionName(),
-                UpdateChecker.LATEST_RELEASE_PAGE_URL,
-            ).apply { widgetLayoutResource = R.layout.preference_widget_chevron }
-            addPreference(versionPreference)
-            addPreference(action("支持开发者", "给开发者买瓶冰可乐", ::showDeveloperSupportDialog))
-            addPreference(link("作者", "github.com/makabaka11", "https://github.com/makabaka11"))
-            addPreference(link("Telegram 频道", "t.me/bilisponsorskip", "https://t.me/bilisponsorskip"))
-            addPreference(link("联系", "ded000@retr0.xyz", "mailto:ded000@retr0.xyz"))
         }
+        body.addMaterialCard(serverRow.card)
+        refreshServerSummary()
+    }
 
-        private fun category(value: String) = PreferenceCategory(host).apply {
-            title = value
-            isIconSpaceReserved = false
+    private fun buildCacheSection(body: LinearLayout) {
+        body.addView(materialSectionHeader(this, "缓存管理"))
+        addToggle(
+            body,
+            SettingsContract.KEY_CACHE_ENABLED,
+            "启用缓存",
+            "启用缓存可以提高视频片段和标签的加载速度。关闭时会清除所有已存储的缓存数据。",
+            true,
+        )
+        val statsCard = materialCard(this, colors)
+        cacheStatsText = TextView(this).apply {
+            text = "正在读取缓存状态…"
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
+            setTextColor(colors.onSurfaceVariant)
+            setPadding(colorDp(16), colorDp(14), colorDp(16), colorDp(10))
         }
-
-        private fun toggle(keyValue: String, titleValue: String, summaryValue: String, default: Boolean) =
-            SwitchPreferenceCompat(host).apply {
-                key = keyValue
-                title = titleValue
-                summary = summaryValue
-                isIconSpaceReserved = false
-                setDefaultValue(default)
-            }
-
-        private fun info(summaryValue: String) = Preference(host).apply {
-            summary = summaryValue
-            isSelectable = false
-            isIconSpaceReserved = false
+        statsCard.addView(cacheStatsText)
+        body.addMaterialCard(statsCard)
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
         }
-
-        private fun info(titleValue: String, summaryValue: String) = info(summaryValue).apply { title = titleValue }
-
-        private fun action(titleValue: String, summaryValue: String, onClick: () -> Unit) = Preference(host).apply {
-            title = titleValue
-            summary = summaryValue
-            isIconSpaceReserved = false
-            widgetLayoutResource = R.layout.preference_widget_chevron
-            setOnPreferenceClickListener {
-                onClick()
-                true
+        val refresh = materialOutlinedButton(this, "刷新缓存统计").apply {
+            setOnClickListener {
+                cacheClient?.request()
+                refreshCacheStatus()
             }
         }
+        val clear = materialOutlinedButton(this, "清除所有缓存").apply {
+            setTextColor(colors.error)
+            setOnClickListener { confirmClearAllCaches() }
+        }
+        buttons.addView(refresh, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = colorDp(4) })
+        buttons.addView(clear, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = colorDp(4) })
+        body.addView(buttons, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = colorDp(8) })
+    }
 
-        private fun link(titleValue: String, summaryValue: String, uri: String) = Preference(host).apply {
-            title = titleValue
-            summary = summaryValue
-            isIconSpaceReserved = false
-            setOnPreferenceClickListener {
-                runCatching {
-                    val action = if (uri.startsWith("mailto:")) Intent.ACTION_SENDTO else Intent.ACTION_VIEW
-                    startActivity(Intent(action, Uri.parse(uri)))
-                }.onFailure { host.toast("无法打开链接") }
-                true
+    private fun buildSubmissionSection(body: LinearLayout) {
+        body.addView(materialSectionHeader(this, "片段提交与投票"))
+        addToggle(
+            body,
+            SettingsContract.KEY_SHOW_SUBMISSION_BUTTON,
+            "显示提交按钮",
+            "在视频播放器控制栏显示片段提交与投票入口",
+            false,
+        )
+        val username = materialSettingRow(this, "用户名", "", colors)
+        usernameSummary = username.summary
+        username.card.setOnClickListener { showUsernameDialog() }
+        body.addMaterialCard(username.card)
+        refreshUsernameSummary()
+        val userId = materialSettingRow(this, "私有用户 ID（高级）", "", colors)
+        userIdSummary = userId.summary
+        userId.card.setOnClickListener { showUserIdDialog() }
+        body.addMaterialCard(userId.card)
+        refreshUserIdSummary()
+        addInfo(body, "私有用户 ID 默认在本机随机生成；日常只需设置上方的公开用户名。这是提交和投票使用的私有凭据，应像密码一样保密。")
+    }
+
+    private fun buildDataSection(body: LinearLayout) {
+        body.addView(materialSectionHeader(this, "数据展示"))
+        val card = materialCard(this, colors)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(colorDp(16), colorDp(14), colorDp(16), colorDp(14))
+        }
+        remoteStatsText = TextView(this).apply {
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge)
+            setTextColor(colors.onSurface)
+            text = "正在加载您的贡献数据…"
+        }
+        localStatsText = TextView(this).apply {
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge)
+            setTextColor(colors.onSurface)
+            setPadding(0, colorDp(10), 0, 0)
+        }
+        refreshButton = materialOutlinedButton(this, "刷新数据").apply {
+            setOnClickListener {
+                requestLocalStatsSync()
+                loadRemoteStats()
             }
         }
+        content.addView(remoteStatsText)
+        content.addView(localStatsText)
+        content.addView(refreshButton, LinearLayout.LayoutParams(-1, -2).apply { topMargin = colorDp(12) })
+        card.addView(content)
+        body.addMaterialCard(card)
+    }
 
-        private fun showDeveloperSupportDialog() {
-            val image = ImageView(host).apply {
-                setImageResource(R.drawable.developer_donation_qr)
-                adjustViewBounds = true
-                maxHeight = (resources.displayMetrics.heightPixels * 0.65f).toInt()
-                scaleType = ImageView.ScaleType.FIT_CENTER
-                contentDescription = "开发者赞赏码"
-            }
-            val horizontalPadding = host.dp(16)
-            val container = FrameLayout(host).apply {
-                setPadding(horizontalPadding, 0, horizontalPadding, 0)
-                addView(
-                    image,
-                    FrameLayout.LayoutParams(
-                        FrameLayout.LayoutParams.MATCH_PARENT,
-                        FrameLayout.LayoutParams.WRAP_CONTENT,
-                    ),
+    private fun buildCategorySection(body: LinearLayout) {
+        body.addView(materialSectionHeader(this, "片段分类行为"))
+        addInfo(body, "分类行为与颜色。默认行为与原版浏览器插件一致；“手动跳过”会在进入片段时提供跳过按钮，静音型片段对应显示“静音”。")
+        SettingsContract.CATEGORIES.forEach { name ->
+            val row = materialSettingRow(this, name.categoryLabel(), "", colors)
+            categorySummaryViews[name] = row.summary
+            row.card.setOnClickListener {
+                val mode = CategoryMode.fromPersisted(
+                    preferences.getString(SettingsContract.categoryModeKey(name), null),
+                    SettingsContract.defaultCategoryMode(name),
                 )
-            }
-            MaterialAlertDialogBuilder(host)
-                .setTitle("支持开发者")
-                .setView(container)
-                .setPositiveButton("关闭", null)
-                .show()
-        }
-
-        fun refreshLocalStats() {
-            if (!::localStats.isInitialized) return
-            val preferences = host.modulePreferences()
-            val count = preferences.getLong(SettingsContract.KEY_LOCAL_SKIP_COUNT, 0L).coerceAtLeast(0L)
-            val minutes = preferences.getLong(SettingsContract.KEY_LOCAL_SAVED_MS, 0L)
-                .coerceAtLeast(0L) / 60_000.0
-            localStats.summary = localStatsSummary(count, minutes)
-        }
-
-        fun refreshUserId() {
-            val preference = findPreference<EditTextPreference>(SettingsContract.KEY_USER_ID) ?: return
-            val userId = host.modulePreferences()
-                .getString(SettingsContract.KEY_USER_ID, "")
-                .orEmpty()
-            preference.text = userId
-            preference.summary = host.userIdSummary(userId)
-            if (Identity.isValid(userId) && ::remoteStats.isInitialized) loadRemoteStats()
-        }
-
-        private fun loadRemoteStats() {
-            if (remoteLoading) return
-            remoteLoading = true
-            remoteLoadingStartedAt = SystemClock.uptimeMillis()
-            dataCategory.setLoading(true)
-            val userId = host.modulePreferences().getString(SettingsContract.KEY_USER_ID, "").orEmpty()
-            if (!Identity.isValid(userId)) {
-                remoteStats.summary = "私有用户 ID 尚未就绪，无法获取贡献数据"
-                remoteLoading = false
-                dataCategory.setLoading(false)
-                return
-            }
-            Thread({
-                val result = SponsorBlockClient { host.modulePreferences().getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).orEmpty() }.getUserContributionStats(userId)
-                host.runOnUiThread {
-                    val elapsed = SystemClock.uptimeMillis() - remoteLoadingStartedAt
-                    val remaining = (MINIMUM_LOADING_VISIBLE_MS - elapsed).coerceAtLeast(0L)
-                    host.window.decorView.postDelayed({
-                        if (!isAdded || !::remoteStats.isInitialized) return@postDelayed
-                        remoteLoading = false
-                        dataCategory.setLoading(false)
-                        remoteStats.summary = when (result) {
-                            is SponsorBlockClient.UserStatsResult.Success ->
-                                contributionStatsSummary(result.stats.viewCount, result.stats.minutesSaved)
-                            is SponsorBlockClient.UserStatsResult.Failure ->
-                                "贡献数据暂时无法获取（${result.message.take(80)}）"
-                        }
-                    }, remaining)
+                showMaterialCategorySettings(
+                    this,
+                    name,
+                    mode,
+                    preferences.getString(SettingsContract.categoryColorKey(name), ""),
+                ) { selectedMode, color ->
+                    preferences.edit()
+                        .putString(SettingsContract.categoryModeKey(name), selectedMode.persistedValue)
+                        .putString(SettingsContract.categoryColorKey(name), color.orEmpty())
+                        .apply()
+                    refreshCategorySummaries()
                 }
-            }, "BiliSponsorSkip-user-stats").apply { isDaemon = true }.start()
+            }
+            body.addMaterialCard(row.card)
         }
+        refreshCategorySummaries()
+    }
 
-        private fun checkForUpdates() {
-            val installedVersion = host.installedVersionName()
-            Thread({
-                val release = UpdateChecker().check(installedVersion)
-                if (release?.updateAvailable != true) return@Thread
-                host.runOnUiThread {
-                    if (!isAdded || !::versionPreference.isInitialized) return@runOnUiThread
-                    versionPreference.summary = boldValues(
-                        "$installedVersion · 有新版本 ${release.tagName}",
-                        "有新版本 ${release.tagName}",
-                    )
-                }
-            }, "BiliSponsorSkip-update-check").apply { isDaemon = true }.start()
+    private fun buildUsageAndAboutSections(body: LinearLayout) {
+        body.addView(materialSectionHeader(this, "使用说明"))
+        addInfo(body, "修改设置后重新打开视频即可生效。LSPosed 中需启用模块并勾选对应的 B 站客户端。\nHook 率统计在每次宿主进程启动后自动上报；点击顶部卡片可查看逐项结果。")
+        body.addView(materialSectionHeader(this, "关于"))
+        val version = materialSettingRow(this, "版本", installedVersionName(), colors)
+        versionSummary = version.summary
+        version.card.setOnClickListener { openLink(UpdateChecker.LATEST_RELEASE_PAGE_URL) }
+        body.addMaterialCard(version.card)
+        addLinkRow(body, "支持开发者", "给开发者买瓶冰可乐") { showDeveloperSupportDialog() }
+        addLinkRow(body, "作者", "github.com/makabaka11") { openLink("https://github.com/makabaka11") }
+        addLinkRow(body, "Telegram 频道", "t.me/bilisponsorskip") { openLink("https://t.me/bilisponsorskip") }
+        addLinkRow(body, "联系", "ded000@retr0.xyz") { openLink("mailto:ded000@retr0.xyz") }
+    }
+
+    private fun addToggle(
+        body: LinearLayout,
+        key: String,
+        title: String,
+        summary: String,
+        default: Boolean,
+    ) {
+        val row = materialToggleRow(this, title, summary, preferences.getBoolean(key, default), colors) { checked ->
+            if (!updatingUi) {
+                updatingUi = true
+                preferences.edit().putBoolean(key, checked).apply()
+                updatingUi = false
+            }
         }
+        switches[key] = row.switch
+        body.addMaterialCard(row.card)
+    }
 
-        private fun formatMinutes(value: Double): String {
-            val formatted = String.format(Locale.US, "%.2f", value.coerceAtLeast(0.0))
-            return formatted.trimEnd('0').trimEnd('.')
+    private fun addInfo(body: LinearLayout, text: String) {
+        val card = materialCard(this, colors)
+        card.strokeWidth = 0
+        card.setCardBackgroundColor(colors.surfaceVariant)
+        card.addView(TextView(this).apply {
+            this.text = text
+            setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
+            setTextColor(colors.onSurfaceVariant)
+            setPadding(colorDp(16), colorDp(12), colorDp(16), colorDp(12))
+        })
+        body.addMaterialCard(card)
+    }
+
+    private fun addLinkRow(body: LinearLayout, title: String, summary: String, onClick: () -> Unit) {
+        val row = materialSettingRow(this, title, summary, colors)
+        row.card.setOnClickListener { onClick() }
+        body.addMaterialCard(row.card)
+    }
+
+    private fun syncSwitch(key: String) {
+        val toggle = switches[key] ?: return
+        val value = preferences.getBoolean(key, switchDefaults[key] ?: false)
+        if (toggle.isChecked == value) return
+        updatingUi = true
+        toggle.isChecked = value
+        updatingUi = false
+    }
+
+    private fun showMinDurationDialog() {
+        val labels = arrayOf("不限制", "1 秒", "2 秒", "5 秒", "10 秒")
+        val values = arrayOf("0", "1", "2", "5", "10")
+        val current = values.indexOf(preferences.getString(SettingsContract.KEY_MIN_DURATION, "0")).coerceAtLeast(0)
+        MaterialAlertDialogBuilder(this)
+            .setTitle("最短片段时长")
+            .setSingleChoiceItems(labels, current) { dialog, which ->
+                preferences.edit().putString(SettingsContract.KEY_MIN_DURATION, values[which]).apply()
+                refreshMinDurationSummary()
+                dialog.dismiss()
+            }
+            .setNegativeButton("取消", null)
+            .show()
+    }
+
+    private fun refreshMinDurationSummary() {
+        if (!::minDurationSummary.isInitialized) return
+        val seconds = preferences.getString(SettingsContract.KEY_MIN_DURATION, "0").orEmpty().toIntOrNull() ?: 0
+        val label = when (seconds) {
+            0 -> "不限制"
+            else -> "$seconds 秒"
         }
+        minDurationSummary.text = "$label；更短的片段不会提示、跳过或静音"
+    }
 
-        private fun contributionStatsSummary(count: Long, minutes: Double): CharSequence {
-            val countText = count.toString()
-            val minutesText = formatMinutes(minutes)
-            return boldValues(
-                "您为大家节省了 $countText 片段的数据（$minutesText 分钟的生命）",
-                countText,
-                minutesText,
+    private fun refreshServerSummary() {
+        if (!::serverSummary.isInitialized) return
+        serverSummary.text = ServerConnection.resolve(
+            preferences.getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).orEmpty(),
+        )
+    }
+
+    private fun refreshCategorySummaries() {
+        SettingsContract.CATEGORIES.forEach { category ->
+            val view = categorySummaryViews[category] ?: return@forEach
+            val mode = CategoryMode.fromPersisted(
+                preferences.getString(SettingsContract.categoryModeKey(category), null),
+                SettingsContract.defaultCategoryMode(category),
             )
+            val custom = CategoryColors.normalize(preferences.getString(SettingsContract.categoryColorKey(category), ""))
+            view.text = "${CATEGORY_BEHAVIOR_LABELS[mode.ordinal]} · ${custom ?: "默认颜色"}；${categorySummary(category)}"
         }
+    }
 
-        private fun localStatsSummary(count: Long, minutes: Double): CharSequence {
-            val countText = count.toString()
-            val minutesText = formatMinutes(minutes)
-            return boldValues("您已跳过 $countText 片段（$minutesText 分钟）", countText, minutesText)
+    private fun refreshUsernameSummary() {
+        if (!::usernameSummary.isInitialized) return
+        usernameSummary.text = preferences.getString(SettingsContract.KEY_USERNAME, "").orEmpty().trim().ifBlank { "未设置" }
+    }
+
+    private fun refreshUserIdSummary() {
+        if (!::userIdSummary.isInitialized) return
+        val value = preferences.getString(SettingsContract.KEY_USER_ID, "").orEmpty()
+        userIdSummary.text = when {
+            Identity.isValid(value) -> "已设置（${value.take(4)}••••${value.takeLast(4)}），仅用于提交和投票"
+            userIdGenerationInProgress -> "正在生成并通过 API 校验…"
+            else -> "未设置"
         }
+    }
 
-        private fun boldValues(text: String, vararg values: String): CharSequence {
-            val result = SpannableString(text)
-            var searchFrom = 0
-            values.forEach { value ->
-                val start = text.indexOf(value, searchFrom)
-                if (start >= 0) {
-                    result.setSpan(
-                        StyleSpan(Typeface.BOLD),
-                        start,
-                        start + value.length,
-                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                    )
-                    searchFrom = start + value.length
+    private fun showUsernameDialog() {
+        val layout = TextInputLayout(this).apply { hint = "公开用户名" }
+        val input = TextInputEditText(layout.context).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            isSingleLine = true
+            setText(preferences.getString(SettingsContract.KEY_USERNAME, ""))
+        }
+        layout.addView(input)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(colorDp(20), colorDp(4), colorDp(20), 0)
+            addView(TextView(this@SettingsActivity).apply {
+                text = "该名称会绑定到本机的私有用户 ID，并显示在空降助手的用户信息中。"
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
+                setTextColor(colors.onSurfaceVariant)
+                setPadding(0, 0, 0, colorDp(12))
+            })
+            addView(layout)
+        }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("设置公开用户名")
+            .setView(container)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val value = input.text?.toString()?.trim().orEmpty()
+                when {
+                    value.isBlank() -> layout.error = "用户名不能为空"
+                    value == preferences.getString(SettingsContract.KEY_USERNAME, "").orEmpty().trim() -> dialog.dismiss()
+                    else -> updateUsername(value) { dialog.dismiss() }
                 }
             }
-            return result
         }
+        dialog.show()
+    }
 
-        private class RefreshPreferenceCategory(
-            context: Context,
-            private val onRefresh: () -> Unit,
-        ) : PreferenceCategory(context) {
-            private var loading = false
-            private var refreshView = WeakReference<View>(null)
-            private var progressView = WeakReference<CircularProgressIndicator>(null)
-
-            init {
-                title = "数据展示"
-                layoutResource = R.layout.preference_category_refresh
-                isIconSpaceReserved = false
-                isSelectable = false
-            }
-
-            fun setLoading(value: Boolean) {
-                if (loading == value) return
-                loading = value
-                renderLoadingState()
-                notifyChanged()
-            }
-
-            override fun onBindViewHolder(holder: PreferenceViewHolder) {
-                super.onBindViewHolder(holder)
-                val refresh = holder.findViewById(R.id.data_refresh_button) as View
-                val progress = holder.findViewById(R.id.data_refresh_progress) as CircularProgressIndicator
-                refreshView = WeakReference(refresh)
-                progressView = WeakReference(progress)
-                renderLoadingState()
-                refresh.setOnClickListener { onRefresh() }
-            }
-
-            private fun renderLoadingState() {
-                val refresh = refreshView.get() ?: return
-                val progress = progressView.get() ?: return
-                refresh.visibility = if (loading) View.INVISIBLE else View.VISIBLE
-                refresh.isEnabled = !loading
-                if (loading) {
-                    progress.isIndeterminate = true
-                    progress.visibility = View.VISIBLE
+    private fun updateUsername(value: String, onSuccess: () -> Unit) {
+        val userId = preferences.getString(SettingsContract.KEY_USER_ID, "").orEmpty()
+        if (!Identity.isValid(userId)) {
+            toast("私有用户 ID 尚未就绪")
+            return
+        }
+        Thread({
+            val result = SponsorBlockClient { currentServerUrl() }.setUsername(userId, value)
+            runOnUiThread {
+                if (result.successful) {
+                    preferences.edit().putString(SettingsContract.KEY_USERNAME, value).apply()
+                    refreshUsernameSummary()
+                    toast("用户名已更新")
+                    onSuccess()
                 } else {
-                    progress.visibility = View.GONE
+                    toast("用户名更新失败：${result.message.replace('\n', ' ').take(100)}", Toast.LENGTH_LONG)
+                }
+            }
+        }, "BiliSponsorSkip-username").apply { isDaemon = true }.start()
+    }
+
+    private fun showUserIdDialog() {
+        val layout = TextInputLayout(this).apply { hint = "至少 32 位私有用户 ID" }
+        val input = TextInputEditText(layout.context).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            isSingleLine = true
+            setText(preferences.getString(SettingsContract.KEY_USER_ID, ""))
+        }
+        layout.addView(input)
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(colorDp(20), colorDp(4), colorDp(20), 0)
+            addView(TextView(this@SettingsActivity).apply {
+                text = "这是提交和投票使用的私有凭据，应像密码一样保密。至少 32 位，请勿填写用户名、账号或手机号。"
+                setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyMedium)
+                setTextColor(colors.onSurfaceVariant)
+                setPadding(0, 0, 0, colorDp(12))
+            })
+            addView(layout)
+        }
+        val dialog = MaterialAlertDialogBuilder(this)
+            .setTitle("导入或更换私有用户 ID")
+            .setView(container)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存", null)
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                val value = input.text?.toString()?.trim().orEmpty()
+                if (!Identity.isValid(value)) {
+                    layout.error = "私有用户 ID 至少需要 32 位"
+                } else {
+                    preferences.edit().putString(SettingsContract.KEY_USER_ID, value).apply()
+                    refreshUserIdSummary()
+                    loadRemoteStats()
+                    dialog.dismiss()
                 }
             }
         }
+        dialog.show()
+    }
 
-        private companion object {
-            const val MINIMUM_LOADING_VISIBLE_MS = 700L
+    private fun refreshLocalStats() {
+        if (!::localStatsText.isInitialized) return
+        val count = preferences.getLong(SettingsContract.KEY_LOCAL_SKIP_COUNT, 0L).coerceAtLeast(0L)
+        val minutes = preferences.getLong(SettingsContract.KEY_LOCAL_SAVED_MS, 0L).coerceAtLeast(0L) / 60_000.0
+        localStatsText.text = localStatsSummary(count, minutes)
+    }
+
+    private fun loadRemoteStats() {
+        if (!::remoteStatsText.isInitialized || remoteLoading) return
+        val userId = preferences.getString(SettingsContract.KEY_USER_ID, "").orEmpty()
+        if (!Identity.isValid(userId)) {
+            remoteStatsText.text = "私有用户 ID 尚未就绪，暂时无法获取贡献数据"
+            return
         }
+        remoteLoading = true
+        refreshButton.isEnabled = false
+        refreshButton.text = "刷新中…"
+        remoteStatsText.text = "正在加载您的贡献数据…"
+        Thread({
+            val result = SponsorBlockClient { currentServerUrl() }.getUserContributionStats(userId)
+            runOnUiThread {
+                remoteLoading = false
+                if (isDestroyed || !::refreshButton.isInitialized || !::remoteStatsText.isInitialized) return@runOnUiThread
+                refreshButton.isEnabled = true
+                refreshButton.text = "刷新数据"
+                remoteStatsText.text = when (result) {
+                    is SponsorBlockClient.UserStatsResult.Success ->
+                        contributionStatsSummary(result.stats.viewCount, result.stats.minutesSaved)
+                    is SponsorBlockClient.UserStatsResult.Failure ->
+                        "贡献数据暂时无法获取（${result.message.take(80)}）"
+                }
+            }
+        }, "BiliSponsorSkip-user-stats").apply { isDaemon = true }.start()
+    }
+
+    private fun formatMinutes(value: Double): String {
+        val formatted = String.format(Locale.US, "%.2f", value.coerceAtLeast(0.0))
+        return formatted.trimEnd('0').trimEnd('.')
+    }
+
+    private fun contributionStatsSummary(count: Long, minutes: Double): CharSequence {
+        val countText = count.toString()
+        val minutesText = formatMinutes(minutes)
+        return boldValues("您为大家节省了 $countText 片段的数据（$minutesText 分钟的生命）", countText, minutesText)
+    }
+
+    private fun localStatsSummary(count: Long, minutes: Double): CharSequence {
+        val countText = count.toString()
+        val minutesText = formatMinutes(minutes)
+        return boldValues("您已跳过 $countText 片段（$minutesText 分钟）", countText, minutesText)
+    }
+
+    private fun boldValues(text: String, vararg values: String): CharSequence {
+        val result = SpannableString(text)
+        var searchFrom = 0
+        values.forEach { value ->
+            val start = text.indexOf(value, searchFrom)
+            if (start >= 0) {
+                result.setSpan(StyleSpan(Typeface.BOLD), start, start + value.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                searchFrom = start + value.length
+            }
+        }
+        return result
+    }
+
+    private fun refreshHookHealth() {
+        if (!::hookPercent.isInitialized || !::hookSummary.isInitialized) return
+        val overview = currentHookHealthOverview()
+        hookPercent.text = if (overview.hasData) "${overview.percent}%" else "--"
+        hookPercent.setTextColor(
+            when {
+                !overview.hasData -> colors.onSurfaceVariant
+                overview.fullyHealthy -> colors.primary
+                overview.failed > 0 -> colors.error
+                else -> colors.onSurfaceVariant
+            },
+        )
+        hookSummary.text = overview.summary()
+    }
+
+    private fun currentHookHealthOverview(): HookHealthOverview {
+        val persisted = hookHealthOverviewFromPreferences({ key -> preferences.getString(key, null) })
+            .snapshots.associateBy { it.hostPackage }
+        return HookHealthOverview(
+            SettingsContract.TARGET_PACKAGES.mapNotNull { host ->
+                liveHookSnapshots[host] ?: persisted[host]
+            },
+        )
+    }
+
+    private fun refreshCacheStatus() {
+        if (!::cacheStatsText.isInitialized) return
+        if (!preferences.getBoolean(SettingsContract.KEY_CACHE_ENABLED, true)) {
+            cacheStatsText.text = "缓存已关闭；片段响应不会保存到缓存"
+            return
+        }
+        val client = cacheClient
+        if (client == null) {
+            cacheStatsText.text = "正在启动缓存状态监听…"
+            return
+        }
+        cacheStatsText.text = "正在读取缓存状态…"
+        client.request()
+    }
+
+    private fun confirmClearAllCaches() {
+        MaterialAlertDialogBuilder(this)
+            .setTitle("清除所有缓存")
+            .setMessage("确定要清除所有片段响应缓存吗？此操作不可撤销。正在运行的客户端会立即清除，其他客户端在下次启动时清除。")
+            .setNegativeButton("取消", null)
+            .setPositiveButton("清除") { _, _ ->
+                clearAllSegmentCaches()
+                cacheStatsText.text = "正在清除缓存…"
+                cacheClient?.clear()
+                toast("已清除片段响应缓存")
+            }
+            .show()
+    }
+
+    private fun clearAllSegmentCaches() {
+        val current = preferences.getString(SettingsContract.KEY_CACHE_EPOCH, "0").orEmpty()
+        preferences.edit().putString(SettingsContract.KEY_CACHE_EPOCH, nextCacheEpoch(current)).apply()
+    }
+
+    private fun showDeveloperSupportDialog() {
+        val image = ImageView(this).apply {
+            setImageResource(R.drawable.developer_donation_qr)
+            adjustViewBounds = true
+            maxHeight = (resources.displayMetrics.heightPixels * 0.65f).toInt()
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "开发者赞赏码"
+        }
+        val container = android.widget.FrameLayout(this).apply {
+            setPadding(colorDp(16), 0, colorDp(16), 0)
+            addView(image, android.widget.FrameLayout.LayoutParams(-1, -2))
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle("支持开发者")
+            .setView(container)
+            .setPositiveButton("关闭", null)
+            .show()
+    }
+
+    private fun openLink(uri: String) {
+        runCatching {
+            val action = if (uri.startsWith("mailto:")) Intent.ACTION_SENDTO else Intent.ACTION_VIEW
+            startActivity(Intent(action, Uri.parse(uri)))
+        }.onFailure { toast("无法打开链接") }
     }
 
     private fun installedVersionName(): String = runCatching {
@@ -518,15 +774,13 @@ class SettingsActivity : AppCompatActivity() {
     }.getOrNull() ?: "未知"
 
     private fun ensureUserId() {
-        val preferences = modulePreferences()
         if (
             Identity.isValid(preferences.getString(SettingsContract.KEY_USER_ID, "").orEmpty()) ||
             userIdGenerationInProgress
         ) return
-
         userIdGenerationInProgress = true
         Thread({
-            val client = SponsorBlockClient { modulePreferences().getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).orEmpty() }
+            val client = SponsorBlockClient { currentServerUrl() }
             var failureMessage: String? = null
             var cleanUserId: String? = null
             for (attempt in 1..MAX_USER_ID_GENERATION_ATTEMPTS) {
@@ -537,11 +791,7 @@ class SettingsActivity : AppCompatActivity() {
                             cleanUserId = candidate
                             break
                         }
-                        Log.d(
-                            "generated user ID was already in use; " +
-                                "attempt=$attempt, views=${result.stats.viewCount}, " +
-                                "minutes=${result.stats.minutesSaved}",
-                        )
+                        Log.d("generated user ID was already in use; attempt=$attempt")
                     }
                     is SponsorBlockClient.UserStatsResult.Failure -> {
                         failureMessage = result.message
@@ -551,29 +801,28 @@ class SettingsActivity : AppCompatActivity() {
             }
             runOnUiThread {
                 userIdGenerationInProgress = false
-                if (
-                    cleanUserId != null &&
-                    !Identity.isValid(preferences.getString(SettingsContract.KEY_USER_ID, "").orEmpty())
-                ) {
-                    preferences.edit()
-                        .putString(SettingsContract.KEY_USER_ID, cleanUserId)
-                        .apply()
-                    window.decorView.post { settingsFragment()?.refreshUserId() }
+                if (cleanUserId != null && !Identity.isValid(preferences.getString(SettingsContract.KEY_USER_ID, "").orEmpty())) {
+                    preferences.edit().putString(SettingsContract.KEY_USER_ID, cleanUserId).apply()
+                    refreshUserIdSummary()
                     toast("已生成并确认全新的私有用户 ID")
+                    if (::remoteStatsText.isInitialized) loadRemoteStats()
                 } else if (cleanUserId == null) {
-                    settingsFragment()?.refreshUserId()
-                    val reason = failureMessage?.replace('\n', ' ')?.take(80)
-                        ?: "多次生成的 ID 均已有数据"
+                    refreshUserIdSummary()
+                    val reason = failureMessage?.replace('\n', ' ')?.take(80) ?: "多次生成的 ID 均已有数据"
                     toast("私有用户 ID 校验失败：$reason", Toast.LENGTH_LONG)
                 }
             }
         }, "BiliSponsorSkip-user-id").apply { isDaemon = true }.start()
     }
 
-    private fun modulePreferences() = PreferenceManager.getDefaultSharedPreferences(this)
+    private fun currentServerUrl(): String = ServerConnection.resolve(
+        preferences.getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).orEmpty(),
+    )
 
-    private fun settingsFragment(): SettingsFragment? =
-        supportFragmentManager.fragments.filterIsInstance<SettingsFragment>().firstOrNull()
+    private fun requestLocalStatsSync() {
+        pushSettingsToTargets()
+        window.decorView.postDelayed({ refreshLocalStats() }, 500L)
+    }
 
     private fun pushSettingsToTargets() {
         val values = settingsBundle()
@@ -590,52 +839,39 @@ class SettingsActivity : AppCompatActivity() {
         }
     }
 
-    private fun requestLocalStatsSync() {
-        pushSettingsToTargets()
-        window.decorView.postDelayed({ settingsFragment()?.refreshLocalStats() }, 500L)
-    }
-
-    private fun settingsBundle(): Bundle {
-        val preferences = modulePreferences()
-        return Bundle().apply {
+    private fun settingsBundle(): Bundle = Bundle().apply {
+        putString(SettingsContract.KEY_SERVER_URL, currentServerUrl())
+        putBoolean(SettingsContract.KEY_ENABLED, preferences.getBoolean(SettingsContract.KEY_ENABLED, true))
+        putBoolean(SettingsContract.KEY_NOTIFY_FOUND, preferences.getBoolean(SettingsContract.KEY_NOTIFY_FOUND, true))
+        putBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, preferences.getBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, true))
+        putBoolean(SettingsContract.KEY_NOTIFY_FETCH_FAILURE, preferences.getBoolean(SettingsContract.KEY_NOTIFY_FETCH_FAILURE, false))
+        putBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, preferences.getBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, true))
+        putBoolean(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, preferences.getBoolean(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, true))
+        putBoolean(SettingsContract.KEY_SKIP_ON_SEEK, preferences.getBoolean(SettingsContract.KEY_SKIP_ON_SEEK, true))
+        putBoolean(SettingsContract.KEY_MUTE_SEGMENTS, preferences.getBoolean(SettingsContract.KEY_MUTE_SEGMENTS, true))
+        putString(SettingsContract.KEY_MIN_DURATION, preferences.getString(SettingsContract.KEY_MIN_DURATION, "0"))
+        putBoolean(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, preferences.getBoolean(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, false))
+        putBoolean(SettingsContract.KEY_CACHE_ENABLED, preferences.getBoolean(SettingsContract.KEY_CACHE_ENABLED, true))
+        putString(SettingsContract.KEY_CACHE_EPOCH, preferences.getString(SettingsContract.KEY_CACHE_EPOCH, "0").orEmpty().ifBlank { "0" })
+        putString(SettingsContract.KEY_USER_ID, preferences.getString(SettingsContract.KEY_USER_ID, ""))
+        putString(SettingsContract.KEY_USERNAME, preferences.getString(SettingsContract.KEY_USERNAME, ""))
+        SettingsContract.CATEGORIES.forEach { category ->
             putString(
-                SettingsContract.KEY_SERVER_URL,
-                ServerConnection.resolve(
-                    preferences.getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).orEmpty(),
-                ),
+                SettingsContract.categoryColorKey(category),
+                CategoryColors.normalize(preferences.getString(SettingsContract.categoryColorKey(category), "")).orEmpty(),
             )
-            putBoolean(SettingsContract.KEY_ENABLED, preferences.getBoolean(SettingsContract.KEY_ENABLED, true))
-            putBoolean(SettingsContract.KEY_NOTIFY_FOUND, preferences.getBoolean(SettingsContract.KEY_NOTIFY_FOUND, true))
-            putBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, preferences.getBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, true))
-            putBoolean(SettingsContract.KEY_NOTIFY_FETCH_FAILURE, preferences.getBoolean(SettingsContract.KEY_NOTIFY_FETCH_FAILURE, false))
-            putBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, preferences.getBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, true))
-            putBoolean(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, preferences.getBoolean(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, true))
-            putBoolean(SettingsContract.KEY_SKIP_ON_SEEK, preferences.getBoolean(SettingsContract.KEY_SKIP_ON_SEEK, true))
-            putString(SettingsContract.KEY_MIN_DURATION, preferences.getString(SettingsContract.KEY_MIN_DURATION, "0"))
-            putBoolean(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, preferences.getBoolean(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, false))
-            putString(SettingsContract.KEY_USER_ID, preferences.getString(SettingsContract.KEY_USER_ID, ""))
-            putString(SettingsContract.KEY_USERNAME, preferences.getString(SettingsContract.KEY_USERNAME, ""))
-            SettingsContract.CATEGORIES.forEach { category ->
-                putString(SettingsContract.categoryColorKey(category),
-                    CategoryColors.normalize(preferences.getString(SettingsContract.categoryColorKey(category), "")).orEmpty())
-                val default = SettingsContract.defaultCategoryMode(category)
-                putString(
-                    SettingsContract.categoryModeKey(category),
-                    CategoryMode.fromPersisted(
-                        preferences.getString(SettingsContract.categoryModeKey(category), default.persistedValue),
-                        default,
-                    ).persistedValue,
-                )
-            }
+            val default = SettingsContract.defaultCategoryMode(category)
+            putString(
+                SettingsContract.categoryModeKey(category),
+                CategoryMode.fromPersisted(
+                    preferences.getString(SettingsContract.categoryModeKey(category), default.persistedValue),
+                    default,
+                ).persistedValue,
+            )
         }
     }
 
-    /**
-     * 旧版本内置的三个接入点全部停用，保存在配置里的旧地址直接迁移到新的默认地址，
-     * 避免用户升级后仍停在失效地址上并看到请求失败。
-     */
     private fun migrateServerAddress() {
-        val preferences = modulePreferences()
         val stored = preferences.getString(SettingsContract.KEY_SERVER_URL, null) ?: return
         if (!ServerConnection.isRetiredPreset(stored)) return
         preferences.edit().putString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).apply()
@@ -643,18 +879,16 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun migrateCategoryModes() {
-        val preferences = modulePreferences()
         val missing = SettingsContract.CATEGORIES.filterNot {
             preferences.contains(SettingsContract.categoryModeKey(it))
         }
         if (missing.isEmpty()) return
-
         val hasLegacySettings = preferences.contains(SettingsContract.KEY_AUTO_SKIP) ||
             SettingsContract.CATEGORIES.any { preferences.contains(SettingsContract.categoryKey(it)) }
         val legacyAutoSkip = preferences.getBoolean(SettingsContract.KEY_AUTO_SKIP, true)
         val editor = preferences.edit()
         missing.forEach { category ->
-            val mode = if (hasLegacySettings) {
+            val mode = if (hasLegacySettings && category in SettingsContract.LEGACY_CATEGORIES) {
                 val enabled = preferences.getBoolean(SettingsContract.categoryKey(category), category == "sponsor")
                 SettingsContract.legacyCategoryMode(enabled, legacyAutoSkip)
             } else {
@@ -664,38 +898,6 @@ class SettingsActivity : AppCompatActivity() {
         }
         editor.apply()
     }
-
-    private fun updateUsername(value: String, oldValue: String, preference: EditTextPreference) {
-        val userId = modulePreferences().getString(SettingsContract.KEY_USER_ID, "").orEmpty()
-        if (!Identity.isValid(userId)) return toast("私有用户 ID 尚未就绪")
-        Thread({
-            val result = SponsorBlockClient { modulePreferences().getString(SettingsContract.KEY_SERVER_URL, ServerConnection.DEFAULT_URL).orEmpty() }.setUsername(userId, value)
-            runOnUiThread {
-                if (result.successful) {
-                    preference.summary = usernameSummary(value)
-                    toast("用户名已更新")
-                } else {
-                    modulePreferences().edit().putString(SettingsContract.KEY_USERNAME, oldValue).apply()
-                    preference.text = oldValue
-                    preference.summary = usernameSummary(oldValue)
-                    toast("用户名更新失败：${result.message.replace('\n', ' ').take(100)}", Toast.LENGTH_LONG)
-                }
-            }
-        }, "BiliSponsorSkip-username").apply { isDaemon = true }.start()
-    }
-
-    private fun userIdSummary(value: String) = when {
-        Identity.isValid(value) -> "已设置（${value.take(4)}••••${value.takeLast(4)}）"
-        userIdGenerationInProgress -> "正在生成并通过 API 校验…"
-        else -> "未设置"
-    }
-    private fun usernameSummary(value: String) = value.trim().ifBlank { "未设置" }
-    private fun toast(value: String, duration: Int = Toast.LENGTH_SHORT) = Toast.makeText(this, value, duration).show()
-    private fun resolveThemeColor(attr: Int): Int = android.util.TypedValue().let { out ->
-        theme.resolveAttribute(attr, out, true)
-        out.data
-    }
-    private fun dp(value: Int) = (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private fun categorySummary(category: String): String = when (category) {
         "sponsor" -> "付费推广、推荐和直接广告"
@@ -707,17 +909,13 @@ class SettingsActivity : AppCompatActivity() {
         "filler" -> "对理解主题非必需的离题内容"
         "padding" -> "黑屏或与主体无关的填充画面"
         "music_offtopic" -> "音乐视频中的非音乐部分"
+        "jumpscare" -> "突发大音量、跳脸、恐怖音效及意外惊吓"
         else -> category
     }
 
+    private fun toast(value: String, duration: Int = Toast.LENGTH_SHORT) = Toast.makeText(this, value, duration).show()
+
     private companion object {
         const val MAX_USER_ID_GENERATION_ATTEMPTS = 5
-        val CATEGORY_MODE_LABELS = arrayOf("禁用", "在进度条中显示", "手动跳过", "自动跳过")
-        val CATEGORY_MODE_VALUES = arrayOf(
-            CategoryMode.DISABLED.persistedValue,
-            CategoryMode.SHOW_OVERLAY.persistedValue,
-            CategoryMode.MANUAL_SKIP.persistedValue,
-            CategoryMode.AUTO_SKIP.persistedValue,
-        )
     }
 }

@@ -1,8 +1,14 @@
 package com.retrsoft.bilisponsorskip
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
 import android.app.Instrumentation
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
 import android.os.Bundle
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.IXposedHookZygoteInit
@@ -22,26 +28,50 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
     override fun handleLoadPackage(lpparam: LoadPackageParam) {
         if (lpparam.packageName !in TARGET_PACKAGES || lpparam.processName != lpparam.packageName) return
 
+        val health = HookHealthTracker(
+            hostPackage = lpparam.packageName,
+        )
+        HookHealthRuntime.install(health)
         val uiLifecycle = UiLifecycleRelay()
-        installInstrumentationActivityHooks(uiLifecycle)
         val initialized = AtomicBoolean(false)
         val lifecycleCallbacksRegistered = AtomicBoolean(false)
-        XposedHelpers.findAndHookMethod(
-            Instrumentation::class.java,
-            "callApplicationOnCreate",
-            Application::class.java,
-            object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (!initialized.compareAndSet(false, true)) return
-                    initialize(lpparam, param.args[0] as Application, uiLifecycle)
-                }
+        try {
+            installInstrumentationActivityHooks(uiLifecycle)
+            XposedHelpers.findAndHookMethod(
+                Instrumentation::class.java,
+                "callApplicationOnCreate",
+                Application::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        if (!initialized.compareAndSet(false, true)) return
+                        try {
+                            initialize(lpparam, param.args[0] as Application, uiLifecycle, health)
+                            health.markPassed(
+                                HookHealthItem.MODULE_INIT,
+                                "Xposed 入口初始化完成；后台 Hook 安装线程已启动",
+                            )
+                        } catch (error: Throwable) {
+                            health.markFailed(HookHealthItem.MODULE_INIT, error.shortDescription())
+                            health.failPending("模块初始化中断：${error.shortDescription()}")
+                            throw error
+                        }
+                    }
 
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    if (!lifecycleCallbacksRegistered.compareAndSet(false, true)) return
-                    registerActivityLifecycleCallbacks(param.args[0] as Application, uiLifecycle)
-                }
-            },
-        )
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        if (!lifecycleCallbacksRegistered.compareAndSet(false, true)) return
+                        registerActivityLifecycleCallbacks(param.args[0] as Application, uiLifecycle)
+                    }
+                },
+            )
+            health.markPassed(
+                HookHealthItem.LIFECYCLE_HOOKS,
+                "Instrumentation callApplicationOnCreate / callActivityOnResume / callActivityOnPause / callActivityOnDestroy",
+            )
+        } catch (error: Throwable) {
+            health.markFailed(HookHealthItem.LIFECYCLE_HOOKS, error.shortDescription())
+            health.failPending("生命周期 Hook 安装失败：${error.shortDescription()}")
+            throw error
+        }
     }
 
     private fun installInstrumentationActivityHooks(uiLifecycle: UiLifecycleRelay) {
@@ -81,13 +111,34 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         lpparam: LoadPackageParam,
         application: Application,
         uiLifecycle: UiLifecycleRelay,
+        health: HookHealthTracker,
     ) {
         Log.d("initializing for ${lpparam.packageName} (${lpparam.appInfo.sourceDir})")
+        runCatching {
+            @Suppress("DEPRECATION")
+            val packageInfo = application.packageManager.getPackageInfo(lpparam.packageName, 0)
+            val versionCode = if (Build.VERSION.SDK_INT >= 28) {
+                packageInfo.longVersionCode
+            } else {
+                @Suppress("DEPRECATION")
+                packageInfo.versionCode.toLong()
+            }
+            health.updateHostInfo(packageInfo.versionName.orEmpty(), versionCode)
+        }.onFailure { Log.e("failed to read host version for hook health", it) }
+        val hookHealthPublisher = HookHealthPublisher(application, health)
+        hookHealthPublisher.start()
         val settings = SettingsRepository(application, loadedModulePath)
         val controller = SkipController(
+            application = application,
             settings = settings,
             localStatsStore = LocalSkipStatsStore(application),
+            responseCache = SegmentResponseCache.open(
+                application,
+                settings.current.serverUrl,
+                settings.current.cacheEpoch,
+            ),
         )
+        installCacheManagementReceiver(application, controller, hookHealthPublisher)
         // dex 扫描结果按宿主版本持久化，DexKit 实例在本次初始化内共享，用完立即释放。
         val dexMethodCache = DexMethodCache.open(application, lpparam.packageName, lpparam.appInfo.sourceDir)
         val dexScanner = DexKitScanner(lpparam.appInfo.sourceDir) {
@@ -109,18 +160,29 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
 
         runCatching {
             BiliSettingsEntryInjector(settings, lpparam.classLoader).install()
-        }.onFailure { Log.e("failed to install Bili settings entry hook", it) }
+        }.onFailure {
+            Log.e("failed to install Bili settings entry hook", it)
+            health.markFailed(HookHealthItem.SETTINGS_ENTRY_HOOK, it.shortDescription())
+        }
 
         runCatching {
             val identityHook = VideoIdentityHook(lpparam.classLoader, controller)
             uiLifecycle.attachIdentity(identityHook)
             identityHook.install()
-        }.onFailure { Log.e("failed to install video identity hooks", it) }
+        }.onFailure {
+            Log.e("failed to install video identity hooks", it)
+            health.markFailed(HookHealthItem.IDENTITY_PLAYER_UNITE, it.shortDescription())
+            health.markFailed(HookHealthItem.IDENTITY_DETAIL_PAGES, it.shortDescription())
+            health.markFailed(HookHealthItem.IDENTITY_STORY, it.shortDescription())
+        }
 
         Thread({
             try {
                 runCatching { playerNotice.install() }
-                    .onFailure { Log.e("failed to install interactive player notice bridge", it) }
+                    .onFailure {
+                        Log.e("failed to install interactive player notice bridge", it)
+                        health.markFailed(HookHealthItem.PLAYER_NOTICE_BRIDGE, it.shortDescription())
+                    }
                 runCatching {
                     PlayerHook(
                         lpparam.classLoader,
@@ -130,11 +192,54 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
                     ).install()
                 }.onFailure {
                     controller.reportPlayerFailure("Hook 安装", it)
+                    health.failPending("播放器 Hook 安装失败：${it.shortDescription()}")
                 }
             } finally {
                 dexScanner.close()
             }
         }, "BiliSponsorSkip-dex").apply { isDaemon = true }.start()
+    }
+
+    @SuppressLint("UnspecifiedRegisterReceiverFlag")
+    private fun installCacheManagementReceiver(
+        application: Application,
+        controller: SkipController,
+        hookHealthPublisher: HookHealthPublisher,
+    ) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                val action = intent?.action ?: return
+                if (action == SettingsContract.ACTION_REQUEST_HOOK_HEALTH) {
+                    val replyPackage = intent.getStringExtra(SettingsContract.EXTRA_HOOK_HEALTH_REPLY_PACKAGE) ?: return
+                    runCatching { hookHealthPublisher.publishTo(replyPackage) }
+                        .onFailure { Log.e("failed to answer hook health request", it) }
+                    return
+                }
+                if (
+                    action != SettingsContract.ACTION_REQUEST_CACHE_STATUS &&
+                    action != SettingsContract.ACTION_CLEAR_CACHE
+                ) return
+                val replyPackage = intent.getStringExtra(SettingsContract.EXTRA_CACHE_REPLY_PACKAGE) ?: return
+                if (
+                    replyPackage != SettingsContract.MODULE_PACKAGE &&
+                    replyPackage !in SettingsContract.TARGET_PACKAGES
+                ) return
+                runCatching {
+                    if (action == SettingsContract.ACTION_CLEAR_CACHE) controller.clearSegmentCaches()
+                    controller.publishCacheStatus(replyPackage)
+                }.onFailure { Log.e("failed to handle segment cache request $action", it) }
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(SettingsContract.ACTION_REQUEST_CACHE_STATUS)
+            addAction(SettingsContract.ACTION_CLEAR_CACHE)
+            addAction(SettingsContract.ACTION_REQUEST_HOOK_HEALTH)
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            application.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+        } else {
+            application.registerReceiver(receiver, filter)
+        }
     }
 
     private fun installTargetActivityHooks(
@@ -248,3 +353,6 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         )
     }
 }
+
+private fun Throwable.shortDescription(): String =
+    "${javaClass.simpleName}: ${message.orEmpty().replace('\n', ' ').take(160)}".trimEnd(':', ' ')

@@ -27,6 +27,7 @@ internal class SponsorBlockClient(
         val uuid: String,
         val category: String,
         val votes: Int = 0,
+        val actionType: String = ACTION_SKIP,
     )
 
     data class MutationResult(
@@ -40,8 +41,18 @@ internal class SponsorBlockClient(
         data class Failure(val retryable: Boolean, val message: String) : Result
     }
 
-    fun getSponsorSegments(bvid: String, cid: String): Result {
-        val prefix = sha256(bvid.trim()).take(4)
+    sealed interface RawResult {
+        data class Response(val payload: CachedSegmentResponse) : RawResult
+        data class Failure(val retryable: Boolean, val message: String) : RawResult
+    }
+
+    /**
+     * Network-only fetch. The controller owns caching so it can discard responses that arrive
+     * after a server switch or cache clear. 200 and 404 bodies are the only cacheable payloads,
+     * matching the upstream extension.
+     */
+    fun fetchRawSegments(bvid: String): RawResult {
+        val prefix = hashPrefix(bvid)
         val connection = URI.create("$server/api/skipSegments/$prefix").toURL().openConnection() as HttpURLConnection
         return try {
             connection.requestMethod = "GET"
@@ -54,18 +65,35 @@ internal class SponsorBlockClient(
             when (val code = connection.responseCode) {
                 HttpURLConnection.HTTP_OK -> {
                     val json = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-                    Result.Success(parseSegments(json, bvid, cid))
+                    RawResult.Response(CachedSegmentResponse(HttpURLConnection.HTTP_OK, json))
                 }
 
-                HttpURLConnection.HTTP_NOT_FOUND -> Result.Success(emptyList())
-                in 500..599 -> Result.Failure(true, "server returned HTTP $code")
-                else -> Result.Failure(false, "server returned HTTP $code")
+                HttpURLConnection.HTTP_NOT_FOUND -> RawResult.Response(
+                    CachedSegmentResponse(HttpURLConnection.HTTP_NOT_FOUND, ""),
+                )
+                in 500..599 -> RawResult.Failure(true, "server returned HTTP $code")
+                else -> RawResult.Failure(false, "server returned HTTP $code")
             }
         } catch (error: Throwable) {
-            Result.Failure(true, error.message ?: error.javaClass.name)
+            RawResult.Failure(true, error.message ?: error.javaClass.name)
         } finally {
             connection.disconnect()
         }
+    }
+
+    fun parsePayload(payload: CachedSegmentResponse, bvid: String, cid: String): Result = when (payload.statusCode) {
+        HttpURLConnection.HTTP_OK -> runCatching {
+            Result.Success(parseSegments(payload.body, bvid, cid))
+        }.getOrElse { error ->
+            Result.Failure(true, error.message ?: error.javaClass.name)
+        }
+        HttpURLConnection.HTTP_NOT_FOUND -> Result.Success(emptyList())
+        else -> Result.Failure(false, "server returned HTTP ${payload.statusCode}")
+    }
+
+    fun getSponsorSegments(bvid: String, cid: String): Result = when (val raw = fetchRawSegments(bvid)) {
+        is RawResult.Response -> parsePayload(raw.payload, bvid, cid)
+        is RawResult.Failure -> Result.Failure(raw.retryable, raw.message)
     }
 
     fun submitSegment(
@@ -177,8 +205,8 @@ internal class SponsorBlockClient(
                     val category = item.optString("category")
                     if (category.isBlank()) continue
 
-                    val actionType = item.optString("actionType", "skip")
-                    if (actionType != "skip") continue
+                    val actionType = item.optString("actionType", ACTION_SKIP)
+                    if (actionType != ACTION_SKIP && actionType != ACTION_MUTE) continue
 
                     val range = item.optJSONArray("segment") ?: continue
                     if (range.length() < 2) continue
@@ -186,16 +214,12 @@ internal class SponsorBlockClient(
                     val endMs = (range.optDouble(1, -1.0) * 1000).toInt()
                     if (startMs < 0 || endMs <= startMs) continue
 
-                    add(Segment(startMs, endMs, item.optString("UUID"), category, item.optInt("votes", 0)))
+                    add(Segment(startMs, endMs, item.optString("UUID"), category, item.optInt("votes", 0), actionType))
                 }
             }.sortedBy(Segment::startMs)
         }
         return emptyList()
     }
-
-    private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")
-        .digest(value.toByteArray(Charsets.UTF_8))
-        .joinToString("") { byte -> "%02x".format(byte) }
 
     private fun executeMutation(url: String, body: String?): MutationResult {
         val connection = URI.create(url).toURL().openConnection() as HttpURLConnection
@@ -231,7 +255,14 @@ internal class SponsorBlockClient(
 
     private fun urlEncode(value: String): String = URLEncoder.encode(value, Charsets.UTF_8.name())
 
-    private companion object {
-        const val CLIENT_VERSION = "0.2.4"
+    companion object {
+        private const val CLIENT_VERSION = "0.2.4"
+        const val ACTION_SKIP = "skip"
+        const val ACTION_MUTE = "mute"
+
+        fun hashPrefix(bvid: String): String = MessageDigest.getInstance("SHA-256")
+            .digest(bvid.trim().toByteArray(Charsets.UTF_8))
+            .joinToString("") { byte -> "%02x".format(byte) }
+            .take(4)
     }
 }

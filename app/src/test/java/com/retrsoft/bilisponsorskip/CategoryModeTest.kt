@@ -15,6 +15,8 @@ class CategoryModeTest {
         assertEquals(CategoryMode.DISABLED, SettingsContract.defaultCategoryMode("filler"))
         assertEquals(CategoryMode.AUTO_SKIP, SettingsContract.defaultCategoryMode("padding"))
         assertEquals(CategoryMode.AUTO_SKIP, SettingsContract.defaultCategoryMode("music_offtopic"))
+        assertEquals(CategoryMode.AUTO_SKIP, SettingsContract.defaultCategoryMode("jumpscare"))
+        assertEquals("惊吓", "jumpscare".categoryLabel())
     }
 
     @Test
@@ -27,6 +29,14 @@ class CategoryModeTest {
     @Test
     fun everySupportedCategoryHasAnExplicitDefault() {
         assertEquals(SettingsContract.CATEGORIES.toSet(), SettingsContract.DEFAULT_CATEGORY_MODES.keys)
+        assertEquals(10, SettingsContract.CATEGORIES.size)
+        assertEquals(CategoryMode.AUTO_SKIP, SettingsSnapshot().categoryMode("jumpscare"))
+    }
+
+    @Test
+    fun newlyAddedCategoryIsNotMisreadAsLegacyDisabledPreference() {
+        assertEquals(SettingsContract.CATEGORIES.toSet(), SettingsContract.LEGACY_CATEGORIES + "jumpscare")
+        assertEquals(CategoryMode.AUTO_SKIP, SettingsSnapshot(categoryModes = mapOf("jumpscare" to CategoryMode.AUTO_SKIP)).categoryMode("jumpscare"))
     }
 
     @Test

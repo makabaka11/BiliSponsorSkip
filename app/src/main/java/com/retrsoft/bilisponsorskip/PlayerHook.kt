@@ -94,6 +94,22 @@ internal class PlayerHook(
         val durationMethods = resolution.durationMethods
         val stateMethods = resolution.stateMethods
         val playerClass = seekMethod.declaringClass
+        HookHealthRuntime.report(
+            HookHealthItem.PLAYER_RESOLVE,
+            true,
+            "播放器=${playerClass.name}; 进度=${positionMethods.size}; 时长=${durationMethods.size}; 状态=${stateMethods.size}",
+        )
+        HookHealthRuntime.report(
+            HookHealthItem.SEEK_CONTROL,
+            true,
+            "${playerClass.name}.${seekMethod.name}${seekMethod.parameterTypes.contentToString()}",
+        )
+        val volumeSupported = PlayerVolumeBinding.supports(playerClass)
+        HookHealthRuntime.report(
+            HookHealthItem.MUTE_CONTROL,
+            volumeSupported,
+            if (volumeSupported) "播放器公开 setVolume 音量接口" else "播放器未公开 setVolume(float, float) 或 setVolume(float)",
+        )
 
         positionMethods.forEach { positionMethod ->
             XposedBridge.hookMethod(positionMethod, object : XC_MethodHook() {
@@ -121,6 +137,7 @@ internal class PlayerHook(
             })
         }
 
+        var constructorHooked = false
         if (!playerClass.isInterface && !Modifier.isAbstract(playerClass.modifiers)) {
             XposedBridge.hookAllConstructors(playerClass, object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
@@ -132,7 +149,13 @@ internal class PlayerHook(
                     )
                 }
             })
+            constructorHooked = true
         }
+        HookHealthRuntime.report(
+            HookHealthItem.PLAYER_PROGRESS_HOOK,
+            true,
+            "Hook ${positionMethods.size} 个进度方法；状态方法 ${stateMethods.size} 个；构造绑定=$constructorHooked",
+        )
         Log.d(
             "player resolved: ${playerClass.name}; seek=${seekMethod.name}${seekMethod.parameterTypes.contentToString()}; " +
                 "position=${positionMethods.joinToString { "${it.declaringClass.simpleName}.${it.name}" }}; " +

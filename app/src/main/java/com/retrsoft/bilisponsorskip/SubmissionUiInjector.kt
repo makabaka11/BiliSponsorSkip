@@ -1006,6 +1006,7 @@ internal class SubmissionUiInjector(
         "music_offtopic" -> "#ff9900"
         "filler" -> "#7300ff"
         "padding" -> "#222222"
+        "jumpscare" -> "#e53935"
         else -> "#999999"
     })
 

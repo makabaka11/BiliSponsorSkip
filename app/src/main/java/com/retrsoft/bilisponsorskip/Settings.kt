@@ -17,8 +17,11 @@ internal data class SettingsSnapshot(
     val showTitleLabel: Boolean = true,
     val showProgressMarkers: Boolean = true,
     val skipOnSeek: Boolean = true,
+    val muteSegments: Boolean = true,
     val minDurationSeconds: Int = 0,
     val showSubmissionButton: Boolean = false,
+    val cacheEnabled: Boolean = true,
+    val cacheEpoch: String = "0",
     val username: String = "",
     val userId: String = "",
     val categoryModes: Map<String, CategoryMode> = SettingsContract.DEFAULT_CATEGORY_MODES,
@@ -81,8 +84,11 @@ internal class SettingsRepository(
             .putBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, snapshot.showTitleLabel)
             .putBoolean(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, snapshot.showProgressMarkers)
             .putBoolean(SettingsContract.KEY_SKIP_ON_SEEK, snapshot.skipOnSeek)
+            .putBoolean(SettingsContract.KEY_MUTE_SEGMENTS, snapshot.muteSegments)
             .putString(SettingsContract.KEY_MIN_DURATION, snapshot.minDurationSeconds.toString())
             .putBoolean(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, snapshot.showSubmissionButton)
+            .putBoolean(SettingsContract.KEY_CACHE_ENABLED, snapshot.cacheEnabled)
+            .putString(SettingsContract.KEY_CACHE_EPOCH, snapshot.cacheEpoch)
             .putString(SettingsContract.KEY_USERNAME, snapshot.username)
             .putString(SettingsContract.KEY_USER_ID, snapshot.userId)
             .apply {
@@ -121,6 +127,19 @@ internal class SettingsRepository(
     init {
         registerMirrorReceiver()
         current = loadCurrentSettings()
+        // The host mirror may predate a cache clear or cache disable performed while the host was
+        // stopped. XSharedPreferences gives us the newer epoch synchronously so stale entries are
+        // invalidated before the first host request, instead of waiting for the async mirror sync.
+        val moduleEpoch = runCatching {
+            preferences.reload()
+            preferences.getString(SettingsContract.KEY_CACHE_EPOCH, null)
+        }.getOrNull()
+        if (isNewerCacheEpoch(moduleEpoch, current.cacheEpoch)) {
+            current = current.copy(
+                cacheEpoch = moduleEpoch!!,
+                cacheEnabled = preferences.getBoolean(SettingsContract.KEY_CACHE_ENABLED, current.cacheEnabled),
+            )
+        }
         Log.d(
             "settings initialized: mirror=${mirrorPreferences.getBoolean(MIRROR_READY, false)}; " +
                 "submission=${current.showSubmissionButton}; " +
@@ -218,9 +237,12 @@ internal class SettingsRepository(
         showTitleLabel = getBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, true),
         showProgressMarkers = getBoolean(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, true),
         skipOnSeek = getBoolean(SettingsContract.KEY_SKIP_ON_SEEK, true),
+        muteSegments = getBoolean(SettingsContract.KEY_MUTE_SEGMENTS, true),
         minDurationSeconds = getString(SettingsContract.KEY_MIN_DURATION, "0")
             .toIntOrNull()?.coerceAtLeast(0) ?: 0,
         showSubmissionButton = getBoolean(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, false),
+        cacheEnabled = getBoolean(SettingsContract.KEY_CACHE_ENABLED, true),
+        cacheEpoch = getString(SettingsContract.KEY_CACHE_EPOCH, "0").trim().ifBlank { "0" },
         username = getString(SettingsContract.KEY_USERNAME, "").trim(),
         userId = getString(SettingsContract.KEY_USER_ID, "").trim(),
         categoryColors = SettingsContract.CATEGORIES.mapNotNull { category ->
@@ -268,8 +290,11 @@ internal object SettingsContract {
     const val KEY_SHOW_TITLE_LABEL = "show_title_label"
     const val KEY_SHOW_PROGRESS_MARKERS = "show_progress_markers"
     const val KEY_SKIP_ON_SEEK = "skip_on_seek"
+    const val KEY_MUTE_SEGMENTS = "mute_segments"
     const val KEY_MIN_DURATION = "min_duration"
     const val KEY_SHOW_SUBMISSION_BUTTON = "show_submission_button"
+    const val KEY_CACHE_ENABLED = "cache_enabled"
+    const val KEY_CACHE_EPOCH = "cache_epoch"
     const val KEY_USER_ID = "user_id"
     const val KEY_USERNAME = "username"
     const val ACTION_UPDATE_SETTINGS = "com.retrsoft.bilisponsorskip.UPDATE_SETTINGS"
@@ -277,6 +302,11 @@ internal object SettingsContract {
     const val ACTION_UPDATE_MODULE_SETTINGS = "com.retrsoft.bilisponsorskip.UPDATE_MODULE_SETTINGS"
     const val ACTION_REQUEST_MODULE_SETTINGS = "com.retrsoft.bilisponsorskip.REQUEST_MODULE_SETTINGS"
     const val ACTION_RECORD_LOCAL_SKIP = "com.retrsoft.bilisponsorskip.RECORD_LOCAL_SKIP"
+    const val ACTION_REQUEST_CACHE_STATUS = "com.retrsoft.bilisponsorskip.REQUEST_CACHE_STATUS"
+    const val ACTION_CACHE_STATUS = "com.retrsoft.bilisponsorskip.CACHE_STATUS"
+    const val ACTION_CLEAR_CACHE = "com.retrsoft.bilisponsorskip.CLEAR_CACHE"
+    const val ACTION_HOOK_HEALTH_UPDATE = "com.retrsoft.bilisponsorskip.HOOK_HEALTH_UPDATE"
+    const val ACTION_REQUEST_HOOK_HEALTH = "com.retrsoft.bilisponsorskip.REQUEST_HOOK_HEALTH"
     const val EXTRA_SETTINGS = "settings"
     const val EXTRA_SETTINGS_SOURCE_PACKAGE = "settings_source_package"
     const val EXTRA_LOADED_MODULE_PATH = "loaded_module_path"
@@ -288,9 +318,22 @@ internal object SettingsContract {
     const val EXTRA_STATS_GENERATION = "stats_generation"
     const val EXTRA_STATS_COUNT = "stats_count"
     const val EXTRA_STATS_SAVED_MS = "stats_saved_ms"
+    const val EXTRA_CACHE_REPLY_PACKAGE = "cache_reply_package"
+    const val EXTRA_CACHE_HOST_PACKAGE = "cache_host_package"
+    const val EXTRA_CACHE_ENABLED = "cache_enabled"
+    const val EXTRA_CACHE_ENTRIES = "cache_entries"
+    const val EXTRA_CACHE_SIZE_BYTES = "cache_size_bytes"
+    const val EXTRA_CACHE_MAX_ENTRIES = "cache_max_entries"
+    const val EXTRA_CACHE_MAX_SIZE_BYTES = "cache_max_size_bytes"
+    const val EXTRA_CACHE_DAILY_HITS = "cache_daily_hits"
+    const val EXTRA_CACHE_DAILY_BYTES_READ = "cache_daily_bytes_read"
+    const val EXTRA_HOOK_HEALTH_HOST_PACKAGE = "hook_health_host_package"
+    const val EXTRA_HOOK_HEALTH_JSON = "hook_health_json"
+    const val EXTRA_HOOK_HEALTH_REPLY_PACKAGE = "hook_health_reply_package"
     const val KEY_LOCAL_SKIP_COUNT = "local_skip_count"
     const val KEY_LOCAL_SAVED_MS = "local_saved_ms"
     const val KEY_LOCAL_STATS_SOURCE_PREFIX = "local_stats_source_v2_"
+    const val KEY_HOOK_HEALTH_PREFIX = "hook_health_snapshot_v1_"
 
     val TARGET_PACKAGES = setOf(
         "tv.danmaku.bili",
@@ -309,6 +352,13 @@ internal object SettingsContract {
         "filler",
         "padding",
         "music_offtopic",
+        "jumpscare",
+    )
+
+    /** Categories present before the jumpscare category was introduced. */
+    val LEGACY_CATEGORIES = setOf(
+        "sponsor", "selfpromo", "interaction", "intro", "outro",
+        "preview", "filler", "padding", "music_offtopic",
     )
 
     val DEFAULT_CATEGORY_MODES: Map<String, CategoryMode> = linkedMapOf(
@@ -321,6 +371,7 @@ internal object SettingsContract {
         "filler" to CategoryMode.DISABLED,
         "padding" to CategoryMode.AUTO_SKIP,
         "music_offtopic" to CategoryMode.AUTO_SKIP,
+        "jumpscare" to CategoryMode.AUTO_SKIP,
     )
 
     fun categoryKey(category: String) = "category_$category"
@@ -345,8 +396,11 @@ internal object SettingsContract {
         putBoolean(KEY_SHOW_TITLE_LABEL, snapshot.showTitleLabel)
         putBoolean(KEY_SHOW_PROGRESS_MARKERS, snapshot.showProgressMarkers)
         putBoolean(KEY_SKIP_ON_SEEK, snapshot.skipOnSeek)
+        putBoolean(KEY_MUTE_SEGMENTS, snapshot.muteSegments)
         putString(KEY_MIN_DURATION, snapshot.minDurationSeconds.toString())
         putBoolean(KEY_SHOW_SUBMISSION_BUTTON, snapshot.showSubmissionButton)
+        putBoolean(KEY_CACHE_ENABLED, snapshot.cacheEnabled)
+        putString(KEY_CACHE_EPOCH, snapshot.cacheEpoch)
         putString(KEY_USERNAME, snapshot.username)
         putString(KEY_USER_ID, snapshot.userId)
         CATEGORIES.forEach { category ->
@@ -363,14 +417,18 @@ internal object SettingsContract {
         KEY_SHOW_TITLE_LABEL,
         KEY_SHOW_PROGRESS_MARKERS,
         KEY_SKIP_ON_SEEK,
+        KEY_MUTE_SEGMENTS,
         KEY_SHOW_SUBMISSION_BUTTON,
+        KEY_CACHE_ENABLED,
     )
 
     val STRING_SETTING_KEYS: List<String>
-        get() = listOf(KEY_SERVER_URL, KEY_MIN_DURATION, KEY_USER_ID, KEY_USERNAME) +
+        get() = listOf(KEY_SERVER_URL, KEY_MIN_DURATION, KEY_USER_ID, KEY_USERNAME, KEY_CACHE_EPOCH) +
             CATEGORIES.map(::categoryModeKey) + CATEGORIES.map(::categoryColorKey)
 
     fun sourceStatsKey(source: String, value: String) = "$KEY_LOCAL_STATS_SOURCE_PREFIX${source}_$value"
+
+    fun hookHealthKey(hostPackage: String) = "$KEY_HOOK_HEALTH_PREFIX$hostPackage"
 }
 
 internal fun String.categoryLabel(): String = when (this) {
@@ -383,5 +441,6 @@ internal fun String.categoryLabel(): String = when (this) {
     "filler" -> "离题闲聊/玩笑"
     "padding" -> "填充内容/前黑/后黑"
     "music_offtopic" -> "音乐中的非音乐部分"
+    "jumpscare" -> "惊吓"
     else -> this
 }

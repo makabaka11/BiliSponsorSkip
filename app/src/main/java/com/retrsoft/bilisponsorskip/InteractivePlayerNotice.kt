@@ -79,6 +79,11 @@ internal class BiliPlayerNoticeBridge(
                 "service=${serviceInterface.name}; " +
                 "show=${showMethod.name}; dismiss=${dismissMethod.name}",
         )
+        HookHealthRuntime.report(
+            HookHealthItem.PLAYER_NOTICE_BRIDGE,
+            true,
+            "service=${serviceInterface.name}; patch=$symptomPatchId",
+        )
     }
 
     override fun showAction(

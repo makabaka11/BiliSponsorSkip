@@ -65,12 +65,16 @@ class SettingsSyncReceiver : BroadcastReceiver() {
                 defaults.showProgressMarkers,
             ),
             skipOnSeek = preferences.getBoolean(SettingsContract.KEY_SKIP_ON_SEEK, defaults.skipOnSeek),
+            muteSegments = preferences.getBoolean(SettingsContract.KEY_MUTE_SEGMENTS, defaults.muteSegments),
             minDurationSeconds = preferences.getString(SettingsContract.KEY_MIN_DURATION, "0")
                 ?.toIntOrNull()?.coerceAtLeast(0) ?: 0,
             showSubmissionButton = preferences.getBoolean(
                 SettingsContract.KEY_SHOW_SUBMISSION_BUTTON,
                 defaults.showSubmissionButton,
             ),
+            cacheEnabled = preferences.getBoolean(SettingsContract.KEY_CACHE_ENABLED, defaults.cacheEnabled),
+            cacheEpoch = preferences.getString(SettingsContract.KEY_CACHE_EPOCH, defaults.cacheEpoch)
+                .orEmpty().trim().ifBlank { "0" },
             username = preferences.getString(SettingsContract.KEY_USERNAME, defaults.username).orEmpty().trim(),
             userId = preferences.getString(SettingsContract.KEY_USER_ID, defaults.userId).orEmpty().trim(),
             categoryColors = SettingsContract.CATEGORIES.mapNotNull { category ->

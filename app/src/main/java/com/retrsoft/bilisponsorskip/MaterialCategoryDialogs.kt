@@ -52,7 +52,7 @@ internal fun showMaterialCategorySettings(
                 .setNeutralButton("恢复默认") { _, _ -> content.updateColor(null) }
                 .setPositiveButton("确定", null).create()
             dialog.setOnShowListener {
-                dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
                     picker.selectedHex?.let { content.updateColor(it); dialog.dismiss() }
                 }
             }

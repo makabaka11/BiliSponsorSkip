@@ -52,6 +52,14 @@
             </intent-filter>
         </receiver>
 
+        <receiver
+            android:name=".HookHealthReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="com.retrsoft.bilisponsorskip.HOOK_HEALTH_UPDATE" />
+            </intent-filter>
+        </receiver>
+
         <meta-data
             android:name="xposedmodule"
             android:value="true" />

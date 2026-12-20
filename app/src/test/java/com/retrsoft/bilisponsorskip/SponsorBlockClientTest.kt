@@ -63,4 +63,55 @@ class SponsorBlockClientTest {
         assertEquals(5.678, segment.getJSONArray("segment").getDouble(1), 0.0)
         assertEquals(36, segment.getString("UUID").length)
     }
+
+    @Test
+    fun parsesSkipAndMuteActionsButRejectsPointAndFullSegments() {
+        val parsed = client.parseSegments(
+            """
+                [{
+                  "videoID": "BV1jumpscare",
+                  "segments": [
+                    {"segment":[0,1],"cid":"42","UUID":"skip-default","category":"sponsor"},
+                    {"segment":[10,12],"cid":"42","UUID":"mute","category":"jumpscare","actionType":"mute"},
+                    {"segment":[20,25],"cid":"42","UUID":"poi","category":"sponsor","actionType":"poi"},
+                    {"segment":[30,40],"cid":"42","UUID":"full","category":"sponsor","actionType":"full"},
+                    {"segment":[40,45],"cid":"99","UUID":"mute-wrong-cid","category":"sponsor","actionType":"mute"}
+                  ]
+                }]
+            """.trimIndent(),
+            bvid = "BV1jumpscare",
+            cid = "42",
+        )
+
+        assertEquals(listOf("skip-default", "mute"), parsed.map { it.uuid })
+        assertEquals(SponsorBlockClient.ACTION_SKIP, parsed[0].actionType)
+        assertEquals(SponsorBlockClient.ACTION_MUTE, parsed[1].actionType)
+        assertEquals("jumpscare", parsed[1].category)
+        assertEquals(10_000, parsed[1].startMs)
+        assertEquals(12_000, parsed[1].endMs)
+    }
+
+    @Test
+    fun muteTypeSegmentsAreGatedByMuteSettingWhileSkipSegmentsStayActive() {
+        val segments = listOf(
+            SponsorBlockClient.Segment(0, 5_000, "skip", "sponsor", actionType = SponsorBlockClient.ACTION_SKIP),
+            SponsorBlockClient.Segment(10_000, 15_000, "mute", "jumpscare", actionType = SponsorBlockClient.ACTION_MUTE),
+            SponsorBlockClient.Segment(20_000, 21_000, "short", "sponsor", actionType = SponsorBlockClient.ACTION_MUTE),
+            SponsorBlockClient.Segment(30_000, 35_000, "unknown", "sponsor", actionType = "full"),
+        )
+
+        assertEquals(listOf("skip"), filterActiveSegments(segments, SettingsSnapshot(muteSegments = false)).map { it.uuid })
+        assertEquals(listOf("skip", "mute", "short"), filterActiveSegments(segments, SettingsSnapshot(muteSegments = true)).map { it.uuid })
+        assertEquals(
+            listOf("skip", "short"),
+            filterActiveSegments(
+                segments,
+                SettingsSnapshot(muteSegments = true, categoryModes = SettingsContract.DEFAULT_CATEGORY_MODES + ("jumpscare" to CategoryMode.DISABLED)),
+            ).map { it.uuid },
+        )
+        assertEquals(
+            listOf("skip", "mute"),
+            filterActiveSegments(segments, SettingsSnapshot(muteSegments = true, minDurationSeconds = 2)).map { it.uuid },
+        )
+    }
 }
