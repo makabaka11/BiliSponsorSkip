@@ -7,6 +7,15 @@ import java.net.HttpURLConnection
 import java.net.URI
 import java.security.MessageDigest
 
+/**
+ * New submissions follow the server's supported action for each category. Jumpscares can only be
+ * muted; sending the default "skip" action for them is rejected with HTTP 400.
+ */
+internal fun submissionActionType(category: String): String = when (category) {
+    "jumpscare" -> SponsorBlockClient.ACTION_MUTE
+    else -> SponsorBlockClient.ACTION_SKIP
+}
+
 internal class SponsorBlockClient(
     private val serverUrl: () -> String = { ServerConnection.DEFAULT_URL },
 ) {
@@ -106,7 +115,15 @@ internal class SponsorBlockClient(
         durationMs: Int,
     ): MutationResult {
         val body = createSubmitPayload(bvid, cid, userId, category, startMs, endMs, durationMs)
-        return executeMutation("$server/api/skipSegments", body.toString())
+        val actionType = submissionActionType(category)
+        return executeMutation("$server/api/skipSegments", body.toString()).also { result ->
+            if (!result.successful) {
+                Log.e(
+                    "segment submission rejected: status=${result.statusCode}; category=$category; " +
+                        "actionType=$actionType; startMs=$startMs; endMs=$endMs; durationMs=$durationMs",
+                )
+            }
+        }
     }
 
     internal fun createSubmitPayload(
@@ -124,7 +141,7 @@ internal class SponsorBlockClient(
             put("segment", JSONArray().put(millisecondsToSeconds(startMs)).put(millisecondsToSeconds(endMs)))
             put("UUID", localUuid)
             put("category", category)
-            put("actionType", "skip")
+            put("actionType", submissionActionType(category))
             put("source", 1)
         }
         return JSONObject().apply {

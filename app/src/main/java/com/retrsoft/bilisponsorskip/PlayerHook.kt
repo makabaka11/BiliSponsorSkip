@@ -11,6 +11,7 @@ import java.lang.ref.WeakReference
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 internal class PlayerHook(
@@ -36,6 +37,7 @@ internal class PlayerHook(
     private val pollTarget = AtomicReference<PollTarget?>()
     private val pollStarted = AtomicBoolean(false)
     private val firstPositionLogged = AtomicBoolean(false)
+    private val lastBoundIdentity = AtomicInteger(0)
 
     fun install() {
         val startedAt = SystemClock.elapsedRealtime()
@@ -296,6 +298,13 @@ internal class PlayerHook(
     ) {
         controller.bindPlayer(player, seekMethod)
         pollTarget.set(PollTarget(WeakReference(player), positionMethod, durationMethod))
+        val identity = System.identityHashCode(player)
+        if (lastBoundIdentity.getAndSet(identity) != identity) {
+            Log.d(
+                "player instance bound: ${player.javaClass.name}@$identity via " +
+                    "${positionMethod.declaringClass.name}.${positionMethod.name}",
+            )
+        }
         if (pollStarted.compareAndSet(false, true)) mainHandler.post(pollRunnable)
     }
 

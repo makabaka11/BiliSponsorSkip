@@ -27,6 +27,10 @@ class SettingsSyncReceiver : BroadcastReceiver() {
             Log.e("failed to persist settings received from embedded Bili page")
             return
         }
+        LauncherIconController.apply(
+            context,
+            values.getBoolean(SettingsContract.KEY_HIDE_LAUNCHER_ICON, false),
+        )
 
         SettingsContract.TARGET_PACKAGES.forEach { targetPackage ->
             context.sendBroadcast(
@@ -71,6 +75,10 @@ class SettingsSyncReceiver : BroadcastReceiver() {
             showSubmissionButton = preferences.getBoolean(
                 SettingsContract.KEY_SHOW_SUBMISSION_BUTTON,
                 defaults.showSubmissionButton,
+            ),
+            hideLauncherIcon = preferences.getBoolean(
+                SettingsContract.KEY_HIDE_LAUNCHER_ICON,
+                defaults.hideLauncherIcon,
             ),
             cacheEnabled = preferences.getBoolean(SettingsContract.KEY_CACHE_ENABLED, defaults.cacheEnabled),
             cacheEpoch = preferences.getString(SettingsContract.KEY_CACHE_EPOCH, defaults.cacheEpoch)

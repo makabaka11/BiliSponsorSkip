@@ -20,6 +20,7 @@ internal data class SettingsSnapshot(
     val muteSegments: Boolean = true,
     val minDurationSeconds: Int = 0,
     val showSubmissionButton: Boolean = false,
+    val hideLauncherIcon: Boolean = false,
     val cacheEnabled: Boolean = true,
     val cacheEpoch: String = "0",
     val username: String = "",
@@ -87,6 +88,7 @@ internal class SettingsRepository(
             .putBoolean(SettingsContract.KEY_MUTE_SEGMENTS, snapshot.muteSegments)
             .putString(SettingsContract.KEY_MIN_DURATION, snapshot.minDurationSeconds.toString())
             .putBoolean(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, snapshot.showSubmissionButton)
+            .putBoolean(SettingsContract.KEY_HIDE_LAUNCHER_ICON, snapshot.hideLauncherIcon)
             .putBoolean(SettingsContract.KEY_CACHE_ENABLED, snapshot.cacheEnabled)
             .putString(SettingsContract.KEY_CACHE_EPOCH, snapshot.cacheEpoch)
             .putString(SettingsContract.KEY_USERNAME, snapshot.username)
@@ -241,6 +243,7 @@ internal class SettingsRepository(
         minDurationSeconds = getString(SettingsContract.KEY_MIN_DURATION, "0")
             .toIntOrNull()?.coerceAtLeast(0) ?: 0,
         showSubmissionButton = getBoolean(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, false),
+        hideLauncherIcon = getBoolean(SettingsContract.KEY_HIDE_LAUNCHER_ICON, false),
         cacheEnabled = getBoolean(SettingsContract.KEY_CACHE_ENABLED, true),
         cacheEpoch = getString(SettingsContract.KEY_CACHE_EPOCH, "0").trim().ifBlank { "0" },
         username = getString(SettingsContract.KEY_USERNAME, "").trim(),
@@ -293,6 +296,7 @@ internal object SettingsContract {
     const val KEY_MUTE_SEGMENTS = "mute_segments"
     const val KEY_MIN_DURATION = "min_duration"
     const val KEY_SHOW_SUBMISSION_BUTTON = "show_submission_button"
+    const val KEY_HIDE_LAUNCHER_ICON = "hide_launcher_icon"
     const val KEY_CACHE_ENABLED = "cache_enabled"
     const val KEY_CACHE_EPOCH = "cache_epoch"
     const val KEY_USER_ID = "user_id"
@@ -399,6 +403,7 @@ internal object SettingsContract {
         putBoolean(KEY_MUTE_SEGMENTS, snapshot.muteSegments)
         putString(KEY_MIN_DURATION, snapshot.minDurationSeconds.toString())
         putBoolean(KEY_SHOW_SUBMISSION_BUTTON, snapshot.showSubmissionButton)
+        putBoolean(KEY_HIDE_LAUNCHER_ICON, snapshot.hideLauncherIcon)
         putBoolean(KEY_CACHE_ENABLED, snapshot.cacheEnabled)
         putString(KEY_CACHE_EPOCH, snapshot.cacheEpoch)
         putString(KEY_USERNAME, snapshot.username)
@@ -419,6 +424,7 @@ internal object SettingsContract {
         KEY_SKIP_ON_SEEK,
         KEY_MUTE_SEGMENTS,
         KEY_SHOW_SUBMISSION_BUTTON,
+        KEY_HIDE_LAUNCHER_ICON,
         KEY_CACHE_ENABLED,
     )
 

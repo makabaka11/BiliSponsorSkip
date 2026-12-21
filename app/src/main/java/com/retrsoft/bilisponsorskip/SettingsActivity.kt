@@ -46,6 +46,7 @@ class SettingsActivity : AppCompatActivity() {
         SettingsContract.KEY_SKIP_ON_SEEK to true,
         SettingsContract.KEY_MUTE_SEGMENTS to true,
         SettingsContract.KEY_SHOW_SUBMISSION_BUTTON to false,
+        SettingsContract.KEY_HIDE_LAUNCHER_ICON to false,
         SettingsContract.KEY_CACHE_ENABLED to true,
     )
     private val categorySummaryViews = linkedMapOf<String, TextView>()
@@ -90,6 +91,10 @@ class SettingsActivity : AppCompatActivity() {
                     key == SettingsContract.KEY_USERNAME -> refreshUsernameSummary()
                     key == SettingsContract.KEY_SERVER_URL -> refreshServerSummary()
                     key == SettingsContract.KEY_MIN_DURATION -> refreshMinDurationSummary()
+                    key == SettingsContract.KEY_HIDE_LAUNCHER_ICON -> {
+                        syncSwitch(key)
+                        applyLauncherIconVisibility(showFailure = true)
+                    }
                     key == SettingsContract.KEY_CACHE_ENABLED -> {
                         syncSwitch(key)
                         if (!preferences.getBoolean(key, true)) clearAllSegmentCaches()
@@ -110,6 +115,7 @@ class SettingsActivity : AppCompatActivity() {
         migrateServerAddress()
         ensureUserId()
         setContentView(buildScreen())
+        applyLauncherIconVisibility()
         refreshLocalStats()
         loadRemoteStats()
         preferences.registerOnSharedPreferenceChangeListener(preferenceListener)
@@ -247,6 +253,13 @@ class SettingsActivity : AppCompatActivity() {
     private fun buildBasicSection(body: LinearLayout) {
         body.addView(materialSectionHeader(this, "基本功能"))
         addToggle(body, SettingsContract.KEY_ENABLED, "启用模块功能", "关闭后仅保留 Hook，不请求片段数据", true)
+        addToggle(
+            body,
+            SettingsContract.KEY_HIDE_LAUNCHER_ICON,
+            "隐藏桌面图标",
+            "隐藏后仍可从哔哩哔哩内的模块设置重新显示",
+            false,
+        )
         addToggle(body, SettingsContract.KEY_NOTIFY_FOUND, "发现片段时提示", "打开含特殊片段的视频后显示 Toast", true)
         addToggle(body, SettingsContract.KEY_NOTIFY_SKIPPED, "执行跳过或静音后提示", "显示跳过/静音的分类和大致时长", true)
         addToggle(body, SettingsContract.KEY_NOTIFY_FETCH_FAILURE, "请求失败时提示", "片段服务器暂时不可用时显示 Toast", false)
@@ -851,6 +864,7 @@ class SettingsActivity : AppCompatActivity() {
         putBoolean(SettingsContract.KEY_MUTE_SEGMENTS, preferences.getBoolean(SettingsContract.KEY_MUTE_SEGMENTS, true))
         putString(SettingsContract.KEY_MIN_DURATION, preferences.getString(SettingsContract.KEY_MIN_DURATION, "0"))
         putBoolean(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, preferences.getBoolean(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON, false))
+        putBoolean(SettingsContract.KEY_HIDE_LAUNCHER_ICON, preferences.getBoolean(SettingsContract.KEY_HIDE_LAUNCHER_ICON, false))
         putBoolean(SettingsContract.KEY_CACHE_ENABLED, preferences.getBoolean(SettingsContract.KEY_CACHE_ENABLED, true))
         putString(SettingsContract.KEY_CACHE_EPOCH, preferences.getString(SettingsContract.KEY_CACHE_EPOCH, "0").orEmpty().ifBlank { "0" })
         putString(SettingsContract.KEY_USER_ID, preferences.getString(SettingsContract.KEY_USER_ID, ""))
@@ -868,6 +882,13 @@ class SettingsActivity : AppCompatActivity() {
                     default,
                 ).persistedValue,
             )
+        }
+    }
+
+    private fun applyLauncherIconVisibility(showFailure: Boolean = false) {
+        val hidden = preferences.getBoolean(SettingsContract.KEY_HIDE_LAUNCHER_ICON, false)
+        if (!LauncherIconController.apply(this, hidden) && showFailure) {
+            toast("桌面图标状态更新失败，请重试", Toast.LENGTH_LONG)
         }
     }
 

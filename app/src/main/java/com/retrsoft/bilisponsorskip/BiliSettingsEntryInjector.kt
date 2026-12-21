@@ -198,6 +198,13 @@ private class EmbeddedSettingsDialog(
         body.addView(info("当前使用内嵌设置，配置会保存在此 B 站客户端中。仅在确认框架可用且独立模块已安装时，才会打开完整设置页。"))
         body.addView(section("基本功能"))
         addSwitch(body, SettingsContract.KEY_ENABLED, "启用模块功能", "关闭后仅保留 Hook，不请求片段数据", initial.enabled)
+        addSwitch(
+            body,
+            SettingsContract.KEY_HIDE_LAUNCHER_ICON,
+            "隐藏桌面图标",
+            "隐藏后仍可从哔哩哔哩内的模块设置重新显示",
+            initial.hideLauncherIcon,
+        )
         addSwitch(body, SettingsContract.KEY_NOTIFY_FOUND, "发现片段时提示", "打开含特殊片段的视频后显示 Toast", initial.notifyFound)
         addSwitch(body, SettingsContract.KEY_NOTIFY_SKIPPED, "执行跳过或静音后提示", "显示跳过/静音的分类和大致时长", initial.notifySkipped)
         addSwitch(body, SettingsContract.KEY_NOTIFY_FETCH_FAILURE, "请求失败时提示", "片段服务器暂时不可用时显示 Toast", initial.notifyFetchFailure)
@@ -580,6 +587,7 @@ private class EmbeddedSettingsDialog(
                     minimumDurationSpinner.selectedItemPosition.coerceIn(MINIMUM_DURATION_VALUES.indices)
                 ],
                 showSubmissionButton = switch(SettingsContract.KEY_SHOW_SUBMISSION_BUTTON),
+                hideLauncherIcon = switch(SettingsContract.KEY_HIDE_LAUNCHER_ICON),
                 cacheEnabled = switch(SettingsContract.KEY_CACHE_ENABLED),
                 cacheEpoch = cacheEpoch,
                 username = username,

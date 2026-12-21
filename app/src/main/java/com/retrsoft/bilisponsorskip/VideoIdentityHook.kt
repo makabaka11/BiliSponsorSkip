@@ -14,6 +14,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 internal data class ResolvedVideoIdentity(val bvid: String, val cid: String)
 
+internal fun storyStopOwnsIdentity(isActive: Boolean, isPaused: Boolean): Boolean = isActive || isPaused
+
 internal fun resolveVideoIdentity(bvid: String?, aid: Long?, cid: Long?): ResolvedVideoIdentity? {
     val cleanCid = cid?.takeIf { it > 0 } ?: return null
     val cleanBvid = bvid?.trim()?.takeIf { it.startsWith("BV") }
@@ -43,7 +45,10 @@ internal class VideoIdentityHook(
             pausedStoryWidget = activeStoryWidget
             activeStoryWidget = null
             requestGeneration.incrementAndGet()
-            controller.clearVideo("story activity paused")
+            // Entering a floating/background player pauses the Story Activity while the same
+            // player keeps reporting progress. Keep the active identity until the Story widget
+            // actually stops; onActivityResumed reactivates it when the Story returns to front.
+            Log.d("story activity paused; keeping active video for background playback")
         }
         if (resumedDetailActivity?.get() === activity) resumedDetailActivity = null
         if (activity.javaClass.name !in DETAIL_ACTIVITY_CLASSES || activeStoryWidget?.get() != null) return
@@ -61,7 +66,7 @@ internal class VideoIdentityHook(
         resumedDetailActivity = WeakReference(activity)
         // Returning from Story to an existing details page does not necessarily send a request.
         // Restore only that page's own identity, and only if no newer identity is available.
-        if (activeStoryWidget?.get() != null) return
+        if (activeStoryWidget?.get() != null || pausedStoryWidget?.get() != null) return
         controller.currentVideo()?.let {
             synchronized(detailVideos) { detailVideos[activity] = it }
             return
@@ -285,8 +290,11 @@ internal class VideoIdentityHook(
             })
         XposedBridge.hookMethod(lifecycle.stopMethod, object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    if (activeStoryWidget?.get() !== param.thisObject) return
-                    activeStoryWidget = null
+                    val isActive = activeStoryWidget?.get() === param.thisObject
+                    val isPaused = pausedStoryWidget?.get() === param.thisObject
+                    if (!storyStopOwnsIdentity(isActive, isPaused)) return
+                    if (isActive) activeStoryWidget = null
+                    if (isPaused) pausedStoryWidget = null
                     requestGeneration.incrementAndGet()
                     controller.clearVideo("story stopped")
                     // Some hosts resume the underlying Activity before stopping its Story

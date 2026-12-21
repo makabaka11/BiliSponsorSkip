@@ -65,6 +65,25 @@ class SponsorBlockClientTest {
     }
 
     @Test
+    fun submitsJumpscaresAsMuteSegments() {
+        assertEquals("mute", submissionActionType("jumpscare"))
+        assertEquals("skip", submissionActionType("sponsor"))
+        assertEquals("skip", submissionActionType("padding"))
+        assertEquals("skip", submissionActionType("music_offtopic"))
+
+        val body = client.createSubmitPayload(
+            bvid = "BV1test",
+            cid = "7",
+            userId = "a".repeat(36),
+            category = "jumpscare",
+            startMs = 1_000,
+            endMs = 2_000,
+            durationMs = 60_000,
+        )
+        assertEquals("mute", body.getJSONArray("segments").getJSONObject(0).getString("actionType"))
+    }
+
+    @Test
     fun parsesSkipAndMuteActionsButRejectsPointAndFullSegments() {
         val parsed = client.parseSegments(
             """
