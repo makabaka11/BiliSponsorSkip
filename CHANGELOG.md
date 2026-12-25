@@ -2,7 +2,7 @@
 
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)，发布日期以 GitHub Release 为准。
 
-## Unreleased
+## 1.5.0
 
 - 修复了粉版 9.25.0 的“详情页与分P身份”Hook 未安装问题，现已100%Hook。
 - 对照上游新增推荐封面整片恰饭标记。
