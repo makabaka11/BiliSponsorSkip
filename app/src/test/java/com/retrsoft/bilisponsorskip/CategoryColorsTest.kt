@@ -21,6 +21,10 @@ class CategoryColorsTest {
         assertEquals(0xFFE53935.toInt(), CategoryColors.resolve("jumpscare"))
         assertEquals(0xFF8E2424.toInt(), CategoryColors.resolve("jumpscare", preview = true))
         assertEquals(0xFFE53935.toInt(), SettingsSnapshot().categoryColor("jumpscare"))
+        assertEquals(0xFF008A5C.toInt(), CategoryColors.resolve("exclusive_access"))
+        assertEquals(0xFF005539.toInt(), CategoryColors.resolve("exclusive_access", preview = true))
+        assertEquals(0xFFFF1684.toInt(), CategoryColors.resolve("poi_highlight"))
+        assertEquals(0xFF9B044C.toInt(), CategoryColors.resolve("poi_highlight", preview = true))
     }
 
     @Test fun categoryOverridesAreIndependentAndTitleEligibilityIsUnchanged() {
@@ -34,7 +38,7 @@ class CategoryColorsTest {
     }
 
     @Test fun textAlwaysChoosesAnAccessibleBlackOrWhiteForeground() {
-        listOf("#FFFF00", "#00D400", "#FFFFFF", "#000000", "#448AFF", "#CC00FF", "#E53935", "#8E2424").forEach {
+        listOf("#FFFF00", "#00D400", "#FFFFFF", "#000000", "#448AFF", "#CC00FF", "#E53935", "#8E2424", "#008A5C", "#005539", "#FF1684", "#9B044C").forEach {
             val background = CategoryColors.resolve("sponsor", it, preview = true)
             assertTrue(contrastRatio(CategoryColors.foreground(background), background) >= 4.5)
         }

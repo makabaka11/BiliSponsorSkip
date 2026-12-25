@@ -72,6 +72,9 @@ internal class SkipController(
     private var seekMethod: Method? = null
 
     @Volatile
+    private var positionMethod: Method? = null
+
+    @Volatile
     private var lastCheckAt = 0L
 
     @Volatile
@@ -91,6 +94,9 @@ internal class SkipController(
 
     @Volatile
     private var activeManualNoticeKey: String? = null
+
+    @Volatile
+    private var pointJumpGuardKey: String? = null
 
     @Volatile
     private var configuredServer = settings.current.serverUrl
@@ -120,6 +126,7 @@ internal class SkipController(
                 restoreMutedPlayback("缓存或服务器设置已变更")
             }
             if (!updated.muteSegments) restoreMutedPlayback("静音片段设置已关闭")
+            pointJumpGuardKey = null
             notifyUiStateChanged()
         }
     }
@@ -157,6 +164,7 @@ internal class SkipController(
             suppressUntil = 0L
             skipGuard.clear()
             muteGuard.clear()
+            pointJumpGuardKey = null
             clearManualSkipNotice()
             Log.d("video changed: ${next.bvid}+${next.cid}")
             notifyUiStateChanged()
@@ -165,7 +173,7 @@ internal class SkipController(
         if (cached == null) ensureLoaded(next) else notifySegmentsFound(next, cached, preferences)
     }
 
-    fun bindPlayer(player: Any, fallbackSeekMethod: Method) {
+    fun bindPlayer(player: Any, fallbackSeekMethod: Method, fallbackPositionMethod: Method? = null) {
         val previous = playerRef?.get()
         if (previous != null && previous !== player) {
             restoreMutedPlayback("播放器实例已更换")
@@ -173,11 +181,27 @@ internal class SkipController(
         }
         playerRef = WeakReference(player)
         seekMethod = fallbackSeekMethod
+        positionMethod = fallbackPositionMethod
+    }
+
+    /**
+     * Read the current player position directly when the user marks a segment boundary, rather than
+     * waiting for the next callback or the 500 ms fallback poll. The host getter is int milliseconds.
+     */
+    fun sampleCurrentPosition(): Int {
+        val player = playerRef?.get() ?: return currentPositionMs
+        val method = positionMethod ?: return currentPositionMs
+        val sampled = (runCatching { method.invokeUnwrapped(player) }.getOrNull() as? Number)?.toInt()
+            ?: return currentPositionMs
+        if (sampled < 0) return currentPositionMs
+        currentPositionMs = sampled
+        return sampled
     }
 
     fun clearVideo(reason: String) {
         restoreMutedPlayback("视频已清空：$reason")
         muteGuard.clear()
+        pointJumpGuardKey = null
         val previous = activeVideo.getAndSet(null) ?: return
         durationMs = 0
         currentPositionMs = 0
@@ -238,7 +262,9 @@ internal class SkipController(
             key == null -> "当前视频信息尚未就绪"
             !Identity.isValid(preferences.userId) -> "请先在模块设置中填写至少 32 位的提交者 ID"
             category !in SettingsContract.CATEGORIES -> "片段类别无效"
-            startMs < 0 || endMs <= startMs -> "片段起止时间无效"
+            submissionActionType(category) == SponsorBlockClient.ACTION_POI && startMs < 0 -> "精彩时刻的时间无效"
+            submissionActionType(category) in setOf(SponsorBlockClient.ACTION_SKIP, SponsorBlockClient.ACTION_MUTE) &&
+                (startMs < 0 || endMs <= startMs) -> "片段起止时间无效"
             else -> null
         }
         if (validationError != null || key == null) {
@@ -362,6 +388,35 @@ internal class SkipController(
             ensureLoaded(key)
             return
         }
+        val autoPoint = selectUpcomingPoint(
+            segments,
+            positionMs,
+            CategoryMode.AUTO_SKIP,
+            preferences,
+        )
+        if (autoPoint != null) {
+            clearManualSkipNotice()
+            restoreMutedPlayback("自动跳转精彩时刻")
+            val attemptKey = pointKey(key, autoPoint)
+            if (pointJumpGuardKey == attemptKey) return
+            val player = playerRef?.get() ?: run {
+                reportPlayerFailure("播放器实例", detail = "检测到自动精彩时刻，但播放器引用为空")
+                return
+            }
+            pointJumpGuardKey = attemptKey
+            suppressUntil = now + SEEK_COOLDOWN_MS
+            if (seek(player, autoPoint.startMs, autoPoint)) {
+                suppressUntil = now + SEEK_COOLDOWN_MS
+                Log.d("jumped to highlight ${autoPoint.startMs} (${autoPoint.uuid})")
+                recordLocalSkip((autoPoint.startMs - positionMs).coerceAtLeast(0))
+                if (preferences.notifySkipped) {
+                    showToast("已跳至：${autoPoint.category.categoryLabel()}")
+                }
+            }
+            return
+        } else {
+            pointJumpGuardKey = null
+        }
         val autoSkipSegment = segments.firstOrNull {
             it.actionType == SponsorBlockClient.ACTION_SKIP &&
                 preferences.categoryMode(it.category) == CategoryMode.AUTO_SKIP &&
@@ -445,6 +500,16 @@ internal class SkipController(
         }
 
         restoreMutedPlayback("离开静音片段")
+        val manualPoint = selectUpcomingPoint(
+            segments,
+            positionMs,
+            CategoryMode.MANUAL_SKIP,
+            preferences,
+        )
+        if (manualPoint != null) {
+            showManualPointNotice(key, manualPoint)
+            return
+        }
         val manualSegment = segments.firstOrNull {
             preferences.categoryMode(it.category) == CategoryMode.MANUAL_SKIP &&
                 positionMs >= it.startMs && positionMs < it.endMs
@@ -482,6 +547,55 @@ internal class SkipController(
 
     private fun muteVisitKey(key: VideoKey, segment: SponsorBlockClient.Segment): String =
         "${key.bvid}:${key.cid}:${segment.actionType}:${segment.uuid}:${segment.startMs}:${segment.endMs}"
+
+    private fun pointKey(key: VideoKey, segment: SponsorBlockClient.Segment): String =
+        "${key.bvid}:${key.cid}:${segment.uuid}:${segment.startMs}"
+
+    private fun showManualPointNotice(key: VideoKey, segment: SponsorBlockClient.Segment) {
+        val noticeKey = manualNoticeKey(key, segment)
+        if (activeManualNoticeKey == noticeKey) return
+        clearManualSkipNotice()
+        activeManualNoticeKey = noticeKey
+        val label = segment.category.categoryLabel()
+        val shown = playerNotice?.showAction(
+            message = "要跳到${label}吗？",
+            actionText = "跳转",
+            durationMs = PERSISTENT_PLAYER_NOTICE_DURATION_MS,
+            onAction = { jumpToManualPoint(key, segment) },
+            onDismiss = {},
+        ) == true
+        if (shown) {
+            Log.d("manual highlight notice shown for ${segment.startMs} (${segment.uuid})")
+        } else {
+            Log.e("interactive player notice unavailable for manual highlight: ${segment.uuid}")
+            showToast("检测到可跳转的${label}片段")
+        }
+    }
+
+    private fun jumpToManualPoint(key: VideoKey, segment: SponsorBlockClient.Segment) {
+        mainHandler.post {
+            if (activeVideo.get() != key || currentPositionMs >= segment.startMs || !settings.current.enabled) return@post
+            val player = playerRef?.get() ?: run {
+                reportPlayerFailure("播放器实例", detail = "手动跳转精彩时刻时播放器引用为空")
+                return@post
+            }
+            val attemptKey = pointKey(key, segment)
+            if (pointJumpGuardKey == attemptKey) return@post
+            pointJumpGuardKey = attemptKey
+            val position = currentPositionMs
+            restoreMutedPlayback("手动跳转精彩时刻")
+            suppressUntil = System.currentTimeMillis() + SEEK_COOLDOWN_MS
+            if (seek(player, segment.startMs, segment)) {
+                suppressUntil = System.currentTimeMillis() + SEEK_COOLDOWN_MS
+                recordLocalSkip((segment.startMs - position).coerceAtLeast(0))
+                Log.d("manually jumped to highlight ${segment.startMs} (${segment.uuid})")
+                if (settings.current.notifySkipped) {
+                    showToast("已跳至：${segment.category.categoryLabel()}")
+                }
+            }
+            activeManualNoticeKey = null
+        }
+    }
 
     private fun showManualSegmentNotice(
         key: VideoKey,
@@ -854,13 +968,32 @@ internal fun filterActiveSegments(
         val actionEnabled = when (segment.actionType) {
             SponsorBlockClient.ACTION_SKIP -> true
             SponsorBlockClient.ACTION_MUTE -> preferences.muteSegments
+            SponsorBlockClient.ACTION_POI, SponsorBlockClient.ACTION_FULL -> true
             else -> false
         }
+        val durationMs = segment.endMs - segment.startMs
+        val durationAllowed = segment.actionType == SponsorBlockClient.ACTION_POI ||
+            segment.actionType == SponsorBlockClient.ACTION_FULL ||
+            durationMs >= minimumMs
         actionEnabled &&
             preferences.categoryMode(segment.category) != CategoryMode.DISABLED &&
-            segment.endMs - segment.startMs >= minimumMs
+            durationAllowed
     }
 }
+
+/** Mirrors upstream highlight selection: the latest still-future point wins for the given policy. */
+internal fun selectUpcomingPoint(
+    segments: List<SponsorBlockClient.Segment>,
+    positionMs: Int,
+    mode: CategoryMode,
+    preferences: SettingsSnapshot,
+): SponsorBlockClient.Segment? = segments
+    .filter { segment ->
+        segment.actionType == SponsorBlockClient.ACTION_POI &&
+            preferences.categoryMode(segment.category) == mode &&
+            segment.startMs > positionMs
+    }
+    .maxByOrNull { it.startMs }
 
 internal fun shouldPresentManualSkipNotice(
     skipOnSeek: Boolean,

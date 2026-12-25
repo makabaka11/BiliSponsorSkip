@@ -15,6 +15,7 @@ internal data class StoryLifecycleBinding(
  * Observed contracts:
  * - Pink 8.41 / 9.24 (domestic): bind l0(controller), onStart(int), onStop(int)
  * - Play/international 3.20.4: bind K2(controller), b(int)=onStart(reportShow), a(int)=onStop(dismiss tab dialog)
+ * - Play/international 6.11.0: bind x(controller), J(int)=onStart(report/show), Q(int)=onStop(dismiss tab dialog)
  */
 internal object StoryLifecycleSelector {
     private data class Patch(
@@ -27,6 +28,7 @@ internal object StoryLifecycleSelector {
     private val patches = listOf(
         Patch("named-onStart-onStop", "onStart", "onStop"),
         Patch("play-3.20.4-b-start-a-stop", "b", "a", requiredBindName = "K2"),
+        Patch("play-6.11.0-J-start-Q-stop", "J", "Q", requiredBindName = "x"),
     )
 
     fun select(widgetClass: Class<*>, bindMethodName: String): StoryLifecycleBinding? {

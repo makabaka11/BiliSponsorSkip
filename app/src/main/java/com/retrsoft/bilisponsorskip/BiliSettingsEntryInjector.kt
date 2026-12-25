@@ -209,6 +209,13 @@ private class EmbeddedSettingsDialog(
         addSwitch(body, SettingsContract.KEY_NOTIFY_SKIPPED, "执行跳过或静音后提示", "显示跳过/静音的分类和大致时长", initial.notifySkipped)
         addSwitch(body, SettingsContract.KEY_NOTIFY_FETCH_FAILURE, "请求失败时提示", "片段服务器暂时不可用时显示 Toast", initial.notifyFetchFailure)
         addSwitch(body, SettingsContract.KEY_SHOW_TITLE_LABEL, "在标题前显示片段标签", "按已启用的片段分类显示彩色标签", initial.showTitleLabel)
+        addSwitch(
+            body,
+            SettingsContract.KEY_THUMBNAIL_LABELS,
+            "在推荐封面显示整片标签",
+            "按上游批量查询整片标签，在推荐卡片封面左上角显示分类徽标",
+            initial.thumbnailLabels,
+        )
         addSwitch(body, SettingsContract.KEY_SHOW_PROGRESS_MARKERS, "在进度条标记片段", "使用分类颜色标出特殊片段所在区间", initial.showProgressMarkers)
         addSwitch(body, SettingsContract.KEY_SKIP_ON_SEEK, "快进到片段中间时仍跳过", "对应网页端的“快进到片段中间时仍然跳过”", initial.skipOnSeek)
         addSwitch(
@@ -316,10 +323,13 @@ private class EmbeddedSettingsDialog(
             val row = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
             fun renderRow() {
                 row.removeAllViews()
-                val mode = categoryModes[category] ?: SettingsContract.defaultCategoryMode(category)
+                val mode = SettingsContract.normalizeCategoryMode(
+                    category,
+                    categoryModes[category] ?: SettingsContract.defaultCategoryMode(category),
+                )
                 val custom = categoryColors[category]
                 row.addView(actionRow(category.categoryLabel(),
-                    "${CATEGORY_BEHAVIOR_LABELS[mode.ordinal]} · ${custom ?: "默认颜色"}；${categorySummary(category)}") {
+                    "${categoryModeLabel(category, mode)} · ${custom ?: "默认颜色"}；${categorySummary(category)}") {
                     showEmbeddedCategorySettings(activity, category, mode, custom,
                         ColorDialogTheme(colors.surface, colors.primaryText, colors.secondaryText, colors.accent)) { value, color ->
                         categoryModes[category] = value
@@ -580,6 +590,7 @@ private class EmbeddedSettingsDialog(
                 notifySkipped = switch(SettingsContract.KEY_NOTIFY_SKIPPED),
                 notifyFetchFailure = switch(SettingsContract.KEY_NOTIFY_FETCH_FAILURE),
                 showTitleLabel = switch(SettingsContract.KEY_SHOW_TITLE_LABEL),
+                thumbnailLabels = switch(SettingsContract.KEY_THUMBNAIL_LABELS),
                 showProgressMarkers = switch(SettingsContract.KEY_SHOW_PROGRESS_MARKERS),
                 skipOnSeek = switch(SettingsContract.KEY_SKIP_ON_SEEK),
                 muteSegments = switch(SettingsContract.KEY_MUTE_SEGMENTS),
@@ -854,6 +865,8 @@ private class EmbeddedSettingsDialog(
         "padding" -> "黑屏或与主体无关的填充画面"
         "music_offtopic" -> "音乐视频中的非音乐部分"
         "jumpscare" -> "突发大音量、跳脸、恐怖音效及意外惊吓"
+        "exclusive_access" -> "整片标签，仅标记整个视频；适用于免费或获补贴的产品、服务或场地"
+        "poi_highlight" -> "多数人寻找的空降时间，例如“封面在 12:34”"
         else -> category
     }
 

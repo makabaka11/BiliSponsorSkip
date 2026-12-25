@@ -138,7 +138,20 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
                 settings.current.cacheEpoch,
             ),
         )
-        installCacheManagementReceiver(application, controller, hookHealthPublisher)
+        val videoLabelRepository = VideoLabelRepository(
+            client = SponsorBlockClient { settings.current.serverUrl },
+            settings = settings,
+            cache = VideoLabelCache.open(
+                application,
+                settings.current.serverUrl,
+                settings.current.cacheEpoch,
+            ),
+        )
+        val feedThumbnailUi = FeedThumbnailInjector(application, settings, videoLabelRepository)
+        installCacheManagementReceiver(application, controller, hookHealthPublisher) {
+            videoLabelRepository.clearCache()
+            feedThumbnailUi.clearCachedLabels()
+        }
         // dex 扫描结果按宿主版本持久化，DexKit 实例在本次初始化内共享，用完立即释放。
         val dexMethodCache = DexMethodCache.open(application, lpparam.packageName, lpparam.appInfo.sourceDir)
         val dexScanner = DexKitScanner(lpparam.appInfo.sourceDir) {
@@ -156,6 +169,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         val playerUi = PlayerUiInjector(application, controller).also(PlayerUiInjector::start)
         val submissionUi = SubmissionUiInjector(application, controller).also(SubmissionUiInjector::start)
         uiLifecycle.attach(playerUi, submissionUi)
+        uiLifecycle.attachFeedThumbnail(feedThumbnailUi)
         installTargetActivityHooks(lpparam.classLoader, uiLifecycle)
 
         runCatching {
@@ -205,6 +219,7 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
         application: Application,
         controller: SkipController,
         hookHealthPublisher: HookHealthPublisher,
+        onClearAdditional: () -> Unit,
     ) {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
@@ -225,7 +240,10 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
                     replyPackage !in SettingsContract.TARGET_PACKAGES
                 ) return
                 runCatching {
-                    if (action == SettingsContract.ACTION_CLEAR_CACHE) controller.clearSegmentCaches()
+                    if (action == SettingsContract.ACTION_CLEAR_CACHE) {
+                        controller.clearSegmentCaches()
+                        onClearAdditional()
+                    }
                     controller.publishCacheStatus(replyPackage)
                 }.onFailure { Log.e("failed to handle segment cache request $action", it) }
             }
@@ -312,22 +330,30 @@ class XposedInit : IXposedHookLoadPackage, IXposedHookZygoteInit {
 
         @Volatile
         private var submissionUi: SubmissionUiInjector? = null
+        @Volatile
+        private var feedThumbnailUi: FeedThumbnailInjector? = null
 
         fun attach(playerUi: PlayerUiInjector, submissionUi: SubmissionUiInjector) {
             this.playerUi = playerUi
             this.submissionUi = submissionUi
         }
 
+        fun attachFeedThumbnail(value: FeedThumbnailInjector) {
+            feedThumbnailUi = value
+        }
+
         fun onActivityResumed(activity: Activity) {
             identityHook?.onActivityResumed(activity)
             playerUi?.onActivityResumed(activity)
             submissionUi?.onActivityResumed(activity)
+            feedThumbnailUi?.onActivityResumed(activity)
         }
 
         fun onActivityPaused(activity: Activity) {
             identityHook?.onActivityPaused(activity)
             playerUi?.onActivityPaused(activity)
             submissionUi?.onActivityPaused(activity)
+            feedThumbnailUi?.onActivityPaused(activity)
         }
 
         fun onActivityDestroyed(activity: Activity) {

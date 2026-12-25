@@ -15,6 +15,7 @@ internal data class SettingsSnapshot(
     val notifySkipped: Boolean = true,
     val notifyFetchFailure: Boolean = false,
     val showTitleLabel: Boolean = true,
+    val thumbnailLabels: Boolean = true,
     val showProgressMarkers: Boolean = true,
     val skipOnSeek: Boolean = true,
     val muteSegments: Boolean = true,
@@ -42,7 +43,7 @@ internal enum class CategoryMode(val persistedValue: String) {
 }
 
 internal fun SettingsSnapshot.categoryMode(category: String): CategoryMode =
-    categoryModes[category] ?: CategoryMode.DISABLED
+    SettingsContract.normalizeCategoryMode(category, categoryModes[category] ?: CategoryMode.DISABLED)
 
 internal class SettingsRepository(
     private val application: Application,
@@ -83,6 +84,7 @@ internal class SettingsRepository(
             .putBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, snapshot.notifySkipped)
             .putBoolean(SettingsContract.KEY_NOTIFY_FETCH_FAILURE, snapshot.notifyFetchFailure)
             .putBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, snapshot.showTitleLabel)
+            .putBoolean(SettingsContract.KEY_THUMBNAIL_LABELS, snapshot.thumbnailLabels)
             .putBoolean(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, snapshot.showProgressMarkers)
             .putBoolean(SettingsContract.KEY_SKIP_ON_SEEK, snapshot.skipOnSeek)
             .putBoolean(SettingsContract.KEY_MUTE_SEGMENTS, snapshot.muteSegments)
@@ -237,6 +239,7 @@ internal class SettingsRepository(
         notifySkipped = getBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, true),
         notifyFetchFailure = getBoolean(SettingsContract.KEY_NOTIFY_FETCH_FAILURE, false),
         showTitleLabel = getBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, true),
+        thumbnailLabels = getBoolean(SettingsContract.KEY_THUMBNAIL_LABELS, true),
         showProgressMarkers = getBoolean(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, true),
         skipOnSeek = getBoolean(SettingsContract.KEY_SKIP_ON_SEEK, true),
         muteSegments = getBoolean(SettingsContract.KEY_MUTE_SEGMENTS, true),
@@ -291,6 +294,7 @@ internal object SettingsContract {
     const val KEY_NOTIFY_SKIPPED = "notify_skipped"
     const val KEY_NOTIFY_FETCH_FAILURE = "notify_fetch_failure"
     const val KEY_SHOW_TITLE_LABEL = "show_title_label"
+    const val KEY_THUMBNAIL_LABELS = "thumbnail_labels"
     const val KEY_SHOW_PROGRESS_MARKERS = "show_progress_markers"
     const val KEY_SKIP_ON_SEEK = "skip_on_seek"
     const val KEY_MUTE_SEGMENTS = "mute_segments"
@@ -357,6 +361,8 @@ internal object SettingsContract {
         "padding",
         "music_offtopic",
         "jumpscare",
+        "exclusive_access",
+        "poi_highlight",
     )
 
     /** Categories present before the jumpscare category was introduced. */
@@ -376,6 +382,8 @@ internal object SettingsContract {
         "padding" to CategoryMode.AUTO_SKIP,
         "music_offtopic" to CategoryMode.AUTO_SKIP,
         "jumpscare" to CategoryMode.AUTO_SKIP,
+        "exclusive_access" to CategoryMode.SHOW_OVERLAY,
+        "poi_highlight" to CategoryMode.MANUAL_SKIP,
     )
 
     fun categoryKey(category: String) = "category_$category"
@@ -384,6 +392,21 @@ internal object SettingsContract {
     fun categoryColorKey(category: String) = "category_color_$category"
 
     fun defaultCategoryMode(category: String) = DEFAULT_CATEGORY_MODES[category] ?: CategoryMode.DISABLED
+
+    /** Exclusive Access is a whole-video label only; it is either hidden or shown, never skipped. */
+    fun normalizeCategoryMode(category: String, mode: CategoryMode): CategoryMode =
+        if (category == "exclusive_access") {
+            if (mode == CategoryMode.DISABLED) CategoryMode.DISABLED else CategoryMode.SHOW_OVERLAY
+        } else {
+            mode
+        }
+
+    fun allowedCategoryModes(category: String): List<CategoryMode> =
+        if (category == "exclusive_access") {
+            listOf(CategoryMode.DISABLED, CategoryMode.SHOW_OVERLAY)
+        } else {
+            CategoryMode.entries
+        }
 
     fun legacyCategoryMode(enabled: Boolean, autoSkip: Boolean): CategoryMode = when {
         !enabled -> CategoryMode.DISABLED
@@ -398,6 +421,7 @@ internal object SettingsContract {
         putBoolean(KEY_NOTIFY_SKIPPED, snapshot.notifySkipped)
         putBoolean(KEY_NOTIFY_FETCH_FAILURE, snapshot.notifyFetchFailure)
         putBoolean(KEY_SHOW_TITLE_LABEL, snapshot.showTitleLabel)
+        putBoolean(KEY_THUMBNAIL_LABELS, snapshot.thumbnailLabels)
         putBoolean(KEY_SHOW_PROGRESS_MARKERS, snapshot.showProgressMarkers)
         putBoolean(KEY_SKIP_ON_SEEK, snapshot.skipOnSeek)
         putBoolean(KEY_MUTE_SEGMENTS, snapshot.muteSegments)
@@ -420,6 +444,7 @@ internal object SettingsContract {
         KEY_NOTIFY_SKIPPED,
         KEY_NOTIFY_FETCH_FAILURE,
         KEY_SHOW_TITLE_LABEL,
+        KEY_THUMBNAIL_LABELS,
         KEY_SHOW_PROGRESS_MARKERS,
         KEY_SKIP_ON_SEEK,
         KEY_MUTE_SEGMENTS,
@@ -448,5 +473,14 @@ internal fun String.categoryLabel(): String = when (this) {
     "padding" -> "填充内容/前黑/后黑"
     "music_offtopic" -> "音乐中的非音乐部分"
     "jumpscare" -> "惊吓"
+    "exclusive_access" -> "独家访问/抢先体验"
+    "poi_highlight" -> "精彩时刻/重点"
     else -> this
 }
+
+internal fun categoryModeLabel(category: String, mode: CategoryMode): String =
+    if (category == "exclusive_access" && mode == CategoryMode.SHOW_OVERLAY) {
+        "显示整片标签"
+    } else {
+        CATEGORY_BEHAVIOR_LABELS[mode.ordinal]
+    }

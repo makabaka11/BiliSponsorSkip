@@ -296,7 +296,7 @@ internal class PlayerHook(
         positionMethod: Method,
         durationMethod: Method?,
     ) {
-        controller.bindPlayer(player, seekMethod)
+        controller.bindPlayer(player, seekMethod, positionMethod)
         pollTarget.set(PollTarget(WeakReference(player), positionMethod, durationMethod))
         val identity = System.identityHashCode(player)
         if (lastBoundIdentity.getAndSet(identity) != identity) {

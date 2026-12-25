@@ -61,6 +61,7 @@ internal class PlayerUiInjector(
     private var globalLayoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
     private var immediateRenderScheduled = false
     private var suppressExpandableTitleHook = false
+    private var hostTitleUpdateDepth = 0
 
     @Volatile
     private var resumedActivity: WeakReference<Activity>? = null
@@ -107,10 +108,17 @@ internal class PlayerUiInjector(
                 // The host may be rebinding this view to another video. Only render() may
                 // decorate, so every span has tracked ownership and can be removed on exit.
                 param.args[0] = stripInlineTitleLabels(text)
+                hostTitleUpdateDepth++
             }
 
             override fun afterHookedMethod(param: MethodHookParam) {
-                if (!suppressExpandableTitleHook) requestImmediateRender()
+                if (suppressExpandableTitleHook || hostTitleUpdateDepth <= 0) return
+                hostTitleUpdateDepth--
+                if (hostTitleUpdateDepth != 0) return
+                val title = param.thisObject as? TextView ?: return
+                // Reattach the owned badge in the same call stack as the host's setText. Posting
+                // to the next frame leaves one undecorated frame visible on expand/collapse.
+                if (!reapplyInlineTitleNow(title)) requestImmediateRender()
             }
         })
         HookHealthRuntime.report(
@@ -146,9 +154,10 @@ internal class PlayerUiInjector(
 
     private fun renderTitleLabel(activity: Activity, snapshot: SkipController.UiSnapshot) {
         val video = snapshot.video ?: return
-        // Title badges describe promotion, rather than every skippable segment type.
-        // Keep sponsor first regardless of the segments' chronological order.
-        val categories = listOf("sponsor", "selfpromo").filter { category ->
+        // Title badges describe promotion and whole-video labels, rather than every segment type.
+        // Keep sponsor first regardless of the segments' chronological order; exclusive access is
+        // the upstream full-video-only category and appears as a title tag without becoming an interval.
+        val categories = listOf("sponsor", "selfpromo", "exclusive_access").filter { category ->
             snapshot.segments.any { it.category == category }
         }
         if (categories.isEmpty()) {
@@ -279,7 +288,7 @@ internal class PlayerUiInjector(
         val originalText = stripInlineTitleLabels(title.text)
         suppressExpandableTitleHook = true
         try {
-            title.text = decorateInlineText(title, originalText, label, category)
+            title.text = decorateInlineText(title, originalText, label, categoryColor(category, preview = true))
         } finally {
             suppressExpandableTitleHook = false
         }
@@ -340,7 +349,7 @@ internal class PlayerUiInjector(
             override fun beforeTextChanged(text: CharSequence?, start: Int, count: Int, after: Int) = Unit
             override fun onTextChanged(text: CharSequence?, start: Int, before: Int, count: Int) = Unit
             override fun afterTextChanged(text: Editable?) {
-                if (suppressExpandableTitleHook) return
+                if (suppressExpandableTitleHook || hostTitleUpdateDepth > 0) return
                 // setText does not clear compound drawables when a recycled Story title is rebound.
                 host.get()?.let(::restoreTitle)
                 requestImmediateRender()
@@ -376,7 +385,7 @@ internal class PlayerUiInjector(
         title: TextView,
         text: CharSequence,
         label: String,
-        category: String,
+        color: Int,
     ): CharSequence {
         val cleanText = stripInlineTitleLabels(text)
         // Activity videos reserve their leading badge inside the title with whitespace/a span.
@@ -389,12 +398,36 @@ internal class PlayerUiInjector(
             insert(insertionIndex, INLINE_LABEL_PLACEHOLDER)
         }
         decoratedText.setSpan(
-            TitleLabelSpan(title, label, categoryColor(category, preview = true)),
+            TitleLabelSpan(title, label, color),
             insertionIndex,
             insertionIndex + INLINE_LABEL_PLACEHOLDER.length,
             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
         )
         return decoratedText
+    }
+
+    /**
+     * Keeps the existing TextView watchers/state and replaces only the owned inline span.
+     * Called synchronously after the host's ExpandableTextView.setText so expand/collapse never
+     * paints an intermediate frame without the category pill.
+     */
+    private fun reapplyInlineTitleNow(title: TextView): Boolean {
+        val state = titleStates[title] ?: return false
+        if (state.inlineSpan == null) return true
+        val snapshot = controller.uiSnapshot()
+        if (!snapshot.showTitleLabel || snapshot.video != state.video) return false
+        val cleanText = stripInlineTitleLabels(title.text)
+        if (cleanText.isBlank()) return false
+        suppressExpandableTitleHook = true
+        try {
+            title.text = decorateInlineText(title, cleanText, state.label, state.color)
+        } finally {
+            suppressExpandableTitleHook = false
+        }
+        val applied = title.text as? Spanned ?: return false
+        val appliedSpan = applied.getSpans(0, applied.length, TitleLabelSpan::class.java).firstOrNull() ?: return false
+        titleStates[title] = state.copy(inlineSpan = appliedSpan)
+        return true
     }
 
     private fun stripInlineTitleLabels(text: CharSequence): CharSequence {
@@ -852,6 +885,7 @@ internal class PlayerUiInjector(
 
         fun update(segments: List<SponsorBlockClient.Segment>, durationMs: Int) {
             val updatedMarkers = segments
+                .filter { it.actionType != SponsorBlockClient.ACTION_FULL }
                 .sortedByDescending { it.endMs - it.startMs }
                 .map { segment ->
                     Marker(

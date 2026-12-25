@@ -29,6 +29,7 @@ internal object PlayerNoticePatchSelector {
         SymptomPatch("t2-r", "t2", "r"),
         SymptomPatch("D1-q", "D1", "q"),
         SymptomPatch("i2-D0", "i2", "D0"),
+        SymptomPatch("D6-Q1", "D6", "Q1"),
     )
 
     fun select(

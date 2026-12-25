@@ -38,7 +38,7 @@ internal class CategorySettingsContent(
     buttonFactory: (Context) -> Button = { Button(it) },
     onPick: (CategorySettingsContent) -> Unit,
 ) : LinearLayout(context) {
-    var mode = initialMode
+    var mode = SettingsContract.normalizeCategoryMode(category, initialMode)
         private set
     var customColor = CategoryColors.normalize(initialColor)
         private set
@@ -49,15 +49,15 @@ internal class CategorySettingsContent(
         setPadding(context.colorDp(20), context.colorDp(8), context.colorDp(20), context.colorDp(12))
         addView(RadioGroup(context).apply {
             orientation = VERTICAL
-            CategoryMode.entries.forEachIndexed { index, value ->
+            SettingsContract.allowedCategoryModes(category).forEach { value ->
                 addView(radioFactory(context).apply {
                     id = View.generateViewId()
-                    text = CATEGORY_BEHAVIOR_LABELS[index]
+                    text = categoryModeLabel(category, value)
                     setTextColor(theme.text)
                     buttonTintList = ColorStateList(arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
                         intArrayOf(theme.accent, theme.secondary))
                     minHeight = context.colorDp(48)
-                    isChecked = initialMode == value
+                    isChecked = mode == value
                     setOnCheckedChangeListener { _, checked -> if (checked) mode = value }
                 }, LayoutParams(-1, -2))
             }

@@ -99,6 +99,7 @@ internal class VideoIdentityHook(
     fun install() {
         val installed = mutableListOf<String>()
         installPlayerUniteHooks()?.let(installed::add)
+        installModernDetailIdentityHook()?.let(installed::add)
         installLegacyVideoDetailHook()?.let(installed::add)
         installLegacyVideoDetailCallbacks()?.let(installed::add)
         installLegacyVideoPageHooks()?.let(installed::add)
@@ -114,13 +115,14 @@ internal class VideoIdentityHook(
             playerUnite != null,
             playerUnite ?: "未找到 PlayerMoss executePlayViewUnite/playViewUnite",
         )
-        val legacyPaths = installed.filter {
-            it.startsWith("legacy-detail") || it.startsWith("legacy-pages") || it.startsWith("legacy-source")
+        val detailPaths = installed.filter {
+            it.startsWith("modern-detail-") ||
+                it.startsWith("legacy-detail") || it.startsWith("legacy-pages") || it.startsWith("legacy-source")
         }
         HookHealthRuntime.report(
             HookHealthItem.IDENTITY_DETAIL_PAGES,
-            legacyPaths.isNotEmpty(),
-            legacyPaths.joinToString().ifEmpty { "未找到旧的详情、分P或播放源身份回调" },
+            detailPaths.isNotEmpty(),
+            detailPaths.joinToString().ifEmpty { "未找到现代或旧版详情、分P或播放源身份回调" },
         )
         val story = installed.firstOrNull { it.startsWith("story-lifecycle(") }
         HookHealthRuntime.report(
@@ -128,6 +130,43 @@ internal class VideoIdentityHook(
             story != null,
             story ?: "未找到可唯一匹配的 StoryTitleWidget 绑定/onStart/onStop 方法",
         )
+    }
+
+    /**
+     * White 6.11 and Pink 9.25 moved detail/page switching to BusinessScopeDriverImpl's
+     * (scope, ..., boolean, int) method. Both versions contain the same scope model, but R8's
+     * method and field names differ:
+     * - White 6.11: f(...) with c=aid, d=bvid, e=cid
+     * - Pink 9.25: h(...) with b=aid, c=bvid, d=cid
+     * Normal recommendation opens provide aid+cid; deep links provide BVID. PlayerMoss remains
+     * the response-side confirmation. Match the stable shape, not either renamed method.
+     */
+    private fun installModernDetailIdentityHook(): String? {
+        val scopeClass = XposedHelpers.findClassIfExists(
+            "com.bilibili.ship.theseus.detail.BusinessScopeDriverImpl",
+            classLoader,
+        ) ?: return null
+        val scopeMethod = scopeClass.declaredMethods.singleOrNull { method ->
+            !Modifier.isStatic(method.modifiers) &&
+                method.returnType == Void.TYPE &&
+                method.parameterCount == 6 &&
+                method.parameterTypes[4] == Boolean::class.javaPrimitiveType &&
+                method.parameterTypes[5] == Int::class.javaPrimitiveType
+        } ?: return null
+        XposedBridge.hookMethod(scopeMethod, object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                val scope = param.args.getOrNull(0) ?: return
+                val fields = resolveModernDetailFields(
+                    b = scope.fieldOrNull("b"),
+                    c = scope.fieldOrNull("c"),
+                    d = scope.fieldOrNull("d"),
+                    e = scope.fieldOrNull("e"),
+                )
+                if (fields.cid != null && fields.cid <= 0L) return
+                readModernDetailIdentity(fields.bvid, fields.aid, fields.cid)
+            }
+        })
+        return "modern-detail-scope(${scopeClass.name}.${scopeMethod.name}:white=c/d/e,pink=b/c/d)"
     }
 
     private fun installPlayerUniteHooks(): String? {
@@ -342,6 +381,11 @@ internal class VideoIdentityHook(
         )
     }
 
+    private fun readModernDetailIdentity(bvid: String?, aid: Long?, cid: Long?) {
+        Log.d("modern detail identity: aid=${aid ?: 0}; bvid=${bvid.orEmpty()}; cid=${cid ?: 0}")
+        updateVideo(bvid, aid, cid)
+    }
+
     private fun readLegacyVideoPage(page: Any) {
         val bvid = lastResolvedBvid ?: return
         val cid = page.numberFieldOrNull(LEGACY_CID_FIELD) ?: return
@@ -433,3 +477,25 @@ private fun Any.fieldOrNull(name: String): Any? =
 
 private fun Any.numberFieldOrNull(name: String): Long? =
     runCatching { XposedHelpers.getLongField(this, name) }.getOrNull()
+
+internal data class ModernDetailFields(val bvid: String?, val aid: Long?, val cid: Long?)
+
+/**
+ * Reads the two observed BusinessScopeDriver scope layouts. White 6.11 stores aid/bvid/cid in
+ * c/d/e; Pink 9.25 shifted them to b/c/d after an extra leading synthetic field. The runtime type
+ * of c is a stable discriminator (Number in white, String in pink).
+ */
+internal fun resolveModernDetailFields(b: Any?, c: Any?, d: Any?, e: Any?): ModernDetailFields =
+    if (c is Number) {
+        ModernDetailFields(
+            bvid = d as? String,
+            aid = c.toLong(),
+            cid = (e as? Number)?.toLong(),
+        )
+    } else {
+        ModernDetailFields(
+            bvid = c as? String,
+            aid = (b as? Number)?.toLong(),
+            cid = (d as? Number)?.toLong(),
+        )
+    }

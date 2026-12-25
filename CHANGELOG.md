@@ -2,6 +2,16 @@
 
 本项目遵循[语义化版本](https://semver.org/lang/zh-CN/)，发布日期以 GitHub Release 为准。
 
+## Unreleased
+
+- 修复粉版 9.25.0 的“详情页与分P身份”Hook 未安装：现代 `BusinessScopeDriverImpl` 的切换方法被 R8 从 `f` 改为 `h(... boolean, int)`，作用域模型字段也因新增合成字段从 `c=aid,d=bvid,e=cid` 变为 `b=aid,c=bvid,d=cid`。改为按方法参数形状匹配，并用运行时字段类型同时识别粉版/白版两套布局；真机粉版 9.25.0 已确认安装现代详情 Hook，Hook 率恢复 100%（12/12）。
+- 对照上游新增推荐封面整片标签：仅扫描当前可见推荐卡片，按上游协议 `POST /api/videoLabels/batch`（每批最多 100 个 BVID）查询整片分类，并采用非 AIGC 标签优先的上游选择规则；新增独立的 1 小时持久缓存（最多 5000 条 / 500 KB），支持服务器、缓存清空联动与独立“在推荐封面显示整片标签”开关。徽标绘制在封面自身的 ViewOverlay 上随卡片滚动，绘制前按当前绑定 BVID 校验，避免 RecyclerView 复用错位。
+- 提高标记时间精度：提交草稿的开始/结束/精彩时刻显示从整秒改为与上游一致的 `分:秒.毫秒` 三位小数，点击“片段现在开始/结束”时直接调用当前播放器的 `getCurrentPosition()` 取毫秒值，不再依赖最多 500ms 滞后的兜底轮询。协议提交本就以三位小数的秒值发送，跳过、静音、seek 与解析也继续使用毫秒。
+- 修复带片段标签的视频详情页在展开/收起简介时标题卡片闪烁：宿主 `ExpandableTextView.setText` 期间暂时抑制 TextWatcher 清理，在 `afterHookedMethod` 同一调用栈内同步剥离并重新附加原有 `TitleLabelSpan`，保留已注册监听与状态；国际版 6.11.0 真机连续展开/收起验证卡片持续显示，不再新增重复 attach/detach。
+- 适配国际版（白版）6.11.0 / versionCode 9240200：新增深色 PlayerToast 通知症状补丁 `D6-Q1`（接口 `nm80`），Story 生命周期新增 `x(controller)` 绑定与 `J(int)=onStart / Q(int)=onStop` 补丁；详情/分P身份新增现代 `BusinessScopeDriverImpl.f` Hook，从作用域读取 `c=aid、d=bvid、e=cid`。真机确认三项失败全部消除，Hook 率从 75%（9/12）恢复为 100%（12/12）。
+- 对照上游 BilibiliSponsorBlock/plugin 新增“独家访问/抢先体验”（`exclusive_access`）与“精彩时刻/重点”（`poi_highlight`）类别：前者使用 `actionType=full` 作为整片标签，默认显示整片标签，主色 `#008A5C`，仅允许禁用或显示；后者使用 `actionType=poi` 作为空降点，默认手动询问，可自动跳至位置/仅进度条显示/禁用，主色 `#FF1684`、预览色 `#9B044C`。独立设置页、B 站内嵌菜单、标题标签、进度条标记、提交与投票界面均同步支持。
+- 扩展片段协议与提交载荷：解析 `skip`、`mute`、`full`、`poi` 四种动作；整片标签归一化为 `[0,0]` 且不参与区间跳过和最短时长过滤，重点只取时间点；提交时独家访问按 `full`、`[0,0]`，精彩时刻按 `poi`、起止相同秒数发送。手动模式提供“要跳到…吗？”/“跳转”气泡，自动模式自动跳至上游选定的重点位置。
+
 ## 1.4.1
 
 - 修复 Story 小窗/后台播放时自动跳过失效：Activity 暂停不再清空当前视频身份，只有 Story 真正停止时才清理；恢复前台时继续复用原身份，后台播放器持续上报进度时仍可触发跳过。

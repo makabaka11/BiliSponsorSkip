@@ -31,6 +31,12 @@ class PlayerNoticePatchSelectorTest {
         fun r(toast: FakePlayerToast)
     }
 
+    private interface White6110Service {
+        fun D6(toast: FakePlayerToast)
+        fun Q1(toast: FakePlayerToast)
+        fun U7(toast: FakePlayerToast)
+    }
+
     private interface AmbiguousService {
         fun D1(toast: FakePlayerToast)
         fun q(toast: FakePlayerToast)
@@ -62,6 +68,16 @@ class PlayerNoticePatchSelectorTest {
 
         assertEquals("t2-r", binding.patchId)
         assertSame(T2RService::class.java, binding.serviceInterface)
+    }
+
+    @Test
+    fun selectsWhite6110PatchFromItsObservedShowAndDismissPair() {
+        val binding = select(listOf(White6110Service::class.java))
+
+        assertEquals("D6-Q1", binding.patchId)
+        assertSame(White6110Service::class.java, binding.serviceInterface)
+        assertEquals("D6", binding.showMethod.name)
+        assertEquals("Q1", binding.dismissMethod.name)
     }
 
     @Test

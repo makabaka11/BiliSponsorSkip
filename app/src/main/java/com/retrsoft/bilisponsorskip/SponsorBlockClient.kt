@@ -8,11 +8,14 @@ import java.net.URI
 import java.security.MessageDigest
 
 /**
- * New submissions follow the server's supported action for each category. Jumpscares can only be
- * muted; sending the default "skip" action for them is rejected with HTTP 400.
+ * New submissions follow the server's supported action for each category: jumpscares are mute
+ * segments, exclusive access is a whole-video full label, highlights are point segments and the
+ * remaining categories use interval skip segments.
  */
 internal fun submissionActionType(category: String): String = when (category) {
     "jumpscare" -> SponsorBlockClient.ACTION_MUTE
+    "exclusive_access" -> SponsorBlockClient.ACTION_FULL
+    "poi_highlight" -> SponsorBlockClient.ACTION_POI
     else -> SponsorBlockClient.ACTION_SKIP
 }
 
@@ -53,6 +56,68 @@ internal class SponsorBlockClient(
     sealed interface RawResult {
         data class Response(val payload: CachedSegmentResponse) : RawResult
         data class Failure(val retryable: Boolean, val message: String) : RawResult
+    }
+
+    sealed interface VideoLabelsResult {
+        data class Success(val labels: Map<String, String?>) : VideoLabelsResult
+        data class Failure(val retryable: Boolean, val message: String) : VideoLabelsResult
+    }
+
+    /**
+     * Upstream whole-video label batch endpoint. This must not be replaced with per-thumbnail
+     * skipSegments requests; at most 100 unique BVIDs are sent in one POST.
+     */
+    fun fetchVideoLabelsBatch(bvids: List<String>): VideoLabelsResult {
+        require(bvids.size in 1..VIDEO_LABEL_BATCH_LIMIT) { "video label batch must contain 1..$VIDEO_LABEL_BATCH_LIMIT BVIDs" }
+        val connection = URI.create("$server$VIDEO_LABEL_BATCH_PATH").toURL()
+            .openConnection() as HttpURLConnection
+        return try {
+            connection.requestMethod = "POST"
+            connection.connectTimeout = 10_000
+            connection.readTimeout = 15_000
+            connection.doOutput = true
+            connection.setRequestProperty("Accept", "application/json")
+            connection.setRequestProperty("Content-Type", "application/json")
+            connection.setRequestProperty("Origin", "BiliSponsorSkip")
+            connection.setRequestProperty("X-Ext-Version", CLIENT_VERSION)
+            val body = JSONObject().put("videoIDs", JSONArray(bvids)).toString()
+            connection.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            val code = connection.responseCode
+            if (code != HttpURLConnection.HTTP_OK) {
+                return VideoLabelsResult.Failure(
+                    retryable = code >= 500 || code == 408 || code == 429,
+                    message = "server returned HTTP $code",
+                )
+            }
+            val json = connection.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            runCatching { VideoLabelsResult.Success(parseVideoLabelsBatch(json)) }.getOrElse {
+                VideoLabelsResult.Failure(true, it.message ?: it.javaClass.name)
+            }
+        } catch (error: Throwable) {
+            VideoLabelsResult.Failure(true, error.message ?: error.javaClass.name)
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /** Upstream picks a non-group label first and only falls back to the AIGC group. */
+    internal fun parseVideoLabelsBatch(json: String): Map<String, String?> {
+        val response = JSONArray(json)
+        val categoriesByVideo = LinkedHashMap<String, MutableList<String>>()
+        for (index in 0 until response.length()) {
+            val video = response.optJSONObject(index) ?: continue
+            val videoId = video.optString("videoID").trim()
+            if (videoId.isEmpty()) continue
+            val categories = categoriesByVideo.getOrPut(videoId) { mutableListOf() }
+            val items = video.optJSONArray("segments") ?: continue
+            for (itemIndex in 0 until items.length()) {
+                val category = items.optJSONObject(itemIndex)?.optString("category").orEmpty().trim()
+                if (category.isNotEmpty()) categories += category
+            }
+        }
+        return categoriesByVideo.mapValues { (_, categories) ->
+            pickPreferredFullVideoCategory(categories)
+        }
     }
 
     /**
@@ -136,12 +201,29 @@ internal class SponsorBlockClient(
         durationMs: Int,
     ): JSONObject {
         val localUuid = Identity.generate()
+        val actionType = submissionActionType(category)
+        val startSeconds: Double
+        val endSeconds: Double
+        when (actionType) {
+            ACTION_FULL -> {
+                startSeconds = 0.0
+                endSeconds = 0.0
+            }
+            ACTION_POI -> {
+                startSeconds = millisecondsToSeconds(startMs)
+                endSeconds = startSeconds
+            }
+            else -> {
+                startSeconds = millisecondsToSeconds(startMs)
+                endSeconds = millisecondsToSeconds(endMs)
+            }
+        }
         val segment = JSONObject().apply {
             put("cid", cid)
-            put("segment", JSONArray().put(millisecondsToSeconds(startMs)).put(millisecondsToSeconds(endMs)))
+            put("segment", JSONArray().put(startSeconds).put(endSeconds))
             put("UUID", localUuid)
             put("category", category)
-            put("actionType", submissionActionType(category))
+            put("actionType", actionType)
             put("source", 1)
         }
         return JSONObject().apply {
@@ -223,15 +305,27 @@ internal class SponsorBlockClient(
                     if (category.isBlank()) continue
 
                     val actionType = item.optString("actionType", ACTION_SKIP)
-                    if (actionType != ACTION_SKIP && actionType != ACTION_MUTE) continue
+                    if (actionType !in SUPPORTED_ACTIONS) continue
 
                     val range = item.optJSONArray("segment") ?: continue
-                    if (range.length() < 2) continue
-                    val startMs = (range.optDouble(0, -1.0) * 1000).toInt()
-                    val endMs = (range.optDouble(1, -1.0) * 1000).toInt()
-                    if (startMs < 0 || endMs <= startMs) continue
+                    if (range.length() < 1) continue
+                    val rawStart = range.optDouble(0, Double.NaN)
+                    if (rawStart.isNaN() || rawStart < 0.0) continue
+                    val rawEnd = if (range.length() >= 2) range.optDouble(1, Double.NaN) else rawStart
+                    val startMs = (rawStart * 1000.0).toInt()
+                    val rawEndMs = if (rawEnd.isNaN()) -1 else (rawEnd * 1000.0).toInt()
+                    val (start, end) = when (actionType) {
+                        // Whole-video labels cover the entire video and are never seek intervals.
+                        ACTION_FULL -> 0 to 0
+                        // Highlights are point targets; an optional raw end is intentionally ignored.
+                        ACTION_POI -> startMs to startMs
+                        else -> {
+                            if (rawEndMs <= startMs) continue
+                            startMs to rawEndMs
+                        }
+                    }
 
-                    add(Segment(startMs, endMs, item.optString("UUID"), category, item.optInt("votes", 0), actionType))
+                    add(Segment(start, end, item.optString("UUID"), category, item.optInt("votes", 0), actionType))
                 }
             }.sortedBy(Segment::startMs)
         }
@@ -276,10 +370,24 @@ internal class SponsorBlockClient(
         private const val CLIENT_VERSION = "0.2.4"
         const val ACTION_SKIP = "skip"
         const val ACTION_MUTE = "mute"
+        const val ACTION_FULL = "full"
+        const val ACTION_POI = "poi"
+        const val VIDEO_LABEL_BATCH_LIMIT = 100
+        private const val VIDEO_LABEL_BATCH_PATH = "/api/videoLabels/batch"
+        private val SUPPORTED_ACTIONS = setOf(ACTION_SKIP, ACTION_MUTE, ACTION_FULL, ACTION_POI)
 
         fun hashPrefix(bvid: String): String = MessageDigest.getInstance("SHA-256")
             .digest(bvid.trim().toByteArray(Charsets.UTF_8))
             .joinToString("") { byte -> "%02x".format(byte) }
             .take(4)
     }
+}
+
+/**
+ * Mirrors upstream getCategoryDisplayPriority: configured group subcategories (currently AIGC)
+ * yield to ordinary whole-video labels when both exist.
+ */
+internal fun pickPreferredFullVideoCategory(categories: List<String>): String? {
+    val cleaned = categories.map(String::trim).filter(String::isNotEmpty)
+    return cleaned.firstOrNull { !it.startsWith("aigc_") } ?: cleaned.firstOrNull()
 }

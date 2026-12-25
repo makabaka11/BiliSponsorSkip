@@ -12,6 +12,9 @@ internal object CategoryColors {
         "filler" to (0x7300FF to 0x2E0066),
         "padding" to (0x222222 to 0x111111),
         "jumpscare" to (0xE53935 to 0x8E2424),
+        // Upstream defines #008A5C for exclusive access; the darker title-label tone follows 0.62x.
+        "exclusive_access" to (0x008A5C to 0x005539),
+        "poi_highlight" to (0xFF1684 to 0x9B044C),
     )
 
     fun normalize(value: String?): String? {

@@ -623,7 +623,11 @@ internal class SubmissionUiInjector(
                 row.addView(summary)
                 row.addView(bodyText(
                     activity,
-                    "${formatPreciseTime(segment.startMs)} 到 ${formatPreciseTime(segment.endMs)}",
+                    when (segment.actionType) {
+                        SponsorBlockClient.ACTION_FULL -> "整片标记"
+                        SponsorBlockClient.ACTION_POI -> formatPreciseTimeMs(segment.startMs)
+                        else -> "${formatPreciseTimeMs(segment.startMs)} 到 ${formatPreciseTimeMs(segment.endMs)}"
+                    },
                     dark,
                 ).apply {
                     textSize = 14f
@@ -703,8 +707,8 @@ internal class SubmissionUiInjector(
             orientation = LinearLayout.VERTICAL
             setPadding(activity.dp(2), activity.dp(6), activity.dp(2), 0)
         }
-        val startState = bodyText(activity, draft.startMs?.let { "开始：${formatTime(it)}" } ?: "开始：未设置", dark)
-        val endState = bodyText(activity, draft.endMs?.let { "结束：${formatTime(it)}" } ?: "结束：未设置", dark)
+        val startState = bodyText(activity, draft.startMs?.let { "开始：${formatPreciseTimeMs(it)}" } ?: "开始：未设置", dark)
+        val endState = bodyText(activity, draft.endMs?.let { "结束：${formatPreciseTimeMs(it)}" } ?: "结束：未设置", dark)
         val startButton = accentButton(activity, "片段现在开始", dark)
         val endButton = accentButton(activity, "片段现在结束", dark).apply {
             visibility = if (draft.startMs == null) View.GONE else View.VISIBLE
@@ -742,28 +746,45 @@ internal class SubmissionUiInjector(
 
         fun updateSubmitState() {
             draft.category = SettingsContract.CATEGORIES[categorySpinner.selectedItemPosition]
-            submit.isEnabled = draft.startMs != null && draft.endMs != null && draft.category.isNotBlank()
+            val action = submissionActionType(draft.category)
+            val isFullVideo = action == SponsorBlockClient.ACTION_FULL
+            val isPoint = action == SponsorBlockClient.ACTION_POI
+            startButton.visibility = if (isFullVideo) View.GONE else View.VISIBLE
+            startButton.text = if (isPoint) "标记精彩时刻" else "片段现在开始"
+            startState.visibility = if (isFullVideo) View.GONE else View.VISIBLE
+            startState.text = when {
+                isPoint -> draft.startMs?.let { "时刻：${formatPreciseTimeMs(it)}" } ?: "时刻：未设置"
+                draft.startMs != null -> "开始：${formatPreciseTimeMs(requireNotNull(draft.startMs))}"
+                else -> "开始：未设置"
+            }
+            val showEndControls = !isFullVideo && !isPoint && draft.startMs != null
+            endButton.visibility = if (showEndControls) View.VISIBLE else View.GONE
+            endState.visibility = if (showEndControls) View.VISIBLE else View.GONE
+            endState.text = draft.endMs?.let { "结束：${formatPreciseTimeMs(it)}" } ?: "结束：未设置"
+            submit.isEnabled = when (action) {
+                SponsorBlockClient.ACTION_FULL -> true
+                SponsorBlockClient.ACTION_POI -> draft.startMs != null
+                else -> draft.startMs != null && draft.endMs != null &&
+                    requireNotNull(draft.endMs) > requireNotNull(draft.startMs)
+            }
             submit.alpha = if (submit.isEnabled) 1f else 0.45f
         }
         setHapticClickListener(startButton) {
-            draft.startMs = controller.uiSnapshot().currentPositionMs
-            draft.endMs = null
-            startState.text = "开始：${formatTime(requireNotNull(draft.startMs))}"
-            endState.text = "结束：未设置"
-            endButton.visibility = View.VISIBLE
-            endState.visibility = View.VISIBLE
+            val now = controller.sampleCurrentPosition()
+            draft.startMs = now
+            draft.endMs = if (submissionActionType(draft.category) == SponsorBlockClient.ACTION_POI) now else null
             updateSubmitState()
         }
         setHapticClickListener(endButton) {
             if (draft.startMs == null) {
                 toast(activity, "请先点击“片段现在开始”")
             } else {
-                val now = controller.uiSnapshot().currentPositionMs
+                val now = controller.sampleCurrentPosition()
                 val first = requireNotNull(draft.startMs)
                 draft.startMs = min(first, now)
                 draft.endMs = max(first, now)
-                startState.text = "开始：${formatTime(requireNotNull(draft.startMs))}"
-                endState.text = "结束：${formatTime(requireNotNull(draft.endMs))}"
+                startState.text = "开始：${formatPreciseTimeMs(requireNotNull(draft.startMs))}"
+                endState.text = "结束：${formatPreciseTimeMs(requireNotNull(draft.endMs))}"
                 updateSubmitState()
             }
         }
@@ -775,16 +796,32 @@ internal class SubmissionUiInjector(
         }
         setHapticClickListener(submit) submitClick@{
             updateSubmitState()
-            val start = draft.startMs ?: return@submitClick
-            val end = draft.endMs ?: return@submitClick
-            if (end <= start) {
-                toast(activity, "片段开始和结束时间不能相同")
-                return@submitClick
+            val category = draft.category
+            val action = submissionActionType(category)
+            val start: Int
+            val end: Int
+            when (action) {
+                SponsorBlockClient.ACTION_FULL -> {
+                    start = 0
+                    end = 0
+                }
+                SponsorBlockClient.ACTION_POI -> {
+                    start = draft.startMs ?: return@submitClick
+                    end = start
+                }
+                else -> {
+                    start = draft.startMs ?: return@submitClick
+                    end = draft.endMs ?: return@submitClick
+                    if (end <= start) {
+                        toast(activity, "片段开始和结束时间不能相同")
+                        return@submitClick
+                    }
+                }
             }
             submit.isEnabled = false
             submit.text = "提交中…"
             setButtonLoading(submit, true, dark, onPrimary = true)
-            controller.submitSegment(draft.category, start, end) { result ->
+            controller.submitSegment(category, start, end) { result ->
                 setButtonLoading(submit, false, dark, onPrimary = true)
                 if (result.successful) {
                     draft.startMs = null
@@ -978,24 +1015,6 @@ internal class SubmissionUiInjector(
         if (!activity.isFinishing && !activity.isDestroyed) Toast.makeText(activity, message, duration).show()
     }
 
-    private fun formatTime(milliseconds: Int): String {
-        val totalSeconds = milliseconds.coerceAtLeast(0) / 1000
-        val hours = totalSeconds / 3600
-        val minutes = totalSeconds % 3600 / 60
-        val seconds = totalSeconds % 60
-        return if (hours > 0) String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
-        else String.format(Locale.US, "%d:%02d", minutes, seconds)
-    }
-
-    private fun formatPreciseTime(milliseconds: Int): String {
-        val value = milliseconds.coerceAtLeast(0)
-        val hours = value / 3_600_000
-        val minutes = value % 3_600_000 / 60_000
-        val seconds = value % 60_000 / 1000.0
-        return if (hours > 0) String.format(Locale.US, "%d:%02d:%06.3f", hours, minutes, seconds)
-        else String.format(Locale.US, "%d:%06.3f", minutes, seconds)
-    }
-
     private fun segmentCategoryColor(category: String): Int = Color.parseColor(when (category) {
         "sponsor" -> "#00d400"
         "selfpromo" -> "#ffff00"
@@ -1007,6 +1026,8 @@ internal class SubmissionUiInjector(
         "filler" -> "#7300ff"
         "padding" -> "#222222"
         "jumpscare" -> "#e53935"
+        "exclusive_access" -> "#008a5c"
+        "poi_highlight" -> "#ff1684"
         else -> "#999999"
     })
 
@@ -1231,4 +1252,14 @@ internal class SubmissionUiInjector(
         const val LIGHT_SURFACE = 0xFFFDFDFD.toInt()
         const val DARK_SURFACE = 0xFF1C1C1E.toInt()
     }
+}
+
+/** Formats SponsorBlock timestamps to the upstream 3-decimal second precision without rounding away ms. */
+internal fun formatPreciseTimeMs(milliseconds: Int): String {
+    val value = milliseconds.coerceAtLeast(0)
+    val hours = value / 3_600_000
+    val minutes = value % 3_600_000 / 60_000
+    val seconds = value % 60_000 / 1000.0
+    return if (hours > 0) String.format(Locale.US, "%d:%02d:%06.3f", hours, minutes, seconds)
+    else String.format(Locale.US, "%d:%06.3f", minutes, seconds)
 }

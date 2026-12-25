@@ -26,6 +26,13 @@ private class UnknownShortNamesWidget {
     fun c(reason: Int) = Unit
 }
 
+private class International6110TitleWidget {
+    fun x(controller: FakeStoryController) = Unit
+    fun J(reason: Int) = Unit
+    fun Q(reason: Int) = Unit
+    fun U0() = Unit
+}
+
 private class WrongBindingForShortNamesWidget {
     fun Z9(controller: FakeStoryController) = Unit
     fun a(reason: Int) = Unit
@@ -60,6 +67,15 @@ class StoryLifecycleSelectorTest {
         assertEquals("play-3.20.4-b-start-a-stop", binding!!.patchId)
         assertEquals("b", binding.startMethod.name)
         assertEquals("a", binding.stopMethod.name)
+    }
+
+    @Test
+    fun international6110MapsJToStartAndQToStopWithXBinding() {
+        val binding = StoryLifecycleSelector.select(International6110TitleWidget::class.java, "x")
+        assertNotNull(binding)
+        assertEquals("play-6.11.0-J-start-Q-stop", binding!!.patchId)
+        assertEquals("J", binding.startMethod.name)
+        assertEquals("Q", binding.stopMethod.name)
     }
 
     @Test

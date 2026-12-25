@@ -42,6 +42,7 @@ class SettingsActivity : AppCompatActivity() {
         SettingsContract.KEY_NOTIFY_SKIPPED to true,
         SettingsContract.KEY_NOTIFY_FETCH_FAILURE to false,
         SettingsContract.KEY_SHOW_TITLE_LABEL to true,
+        SettingsContract.KEY_THUMBNAIL_LABELS to true,
         SettingsContract.KEY_SHOW_PROGRESS_MARKERS to true,
         SettingsContract.KEY_SKIP_ON_SEEK to true,
         SettingsContract.KEY_MUTE_SEGMENTS to true,
@@ -264,6 +265,13 @@ class SettingsActivity : AppCompatActivity() {
         addToggle(body, SettingsContract.KEY_NOTIFY_SKIPPED, "执行跳过或静音后提示", "显示跳过/静音的分类和大致时长", true)
         addToggle(body, SettingsContract.KEY_NOTIFY_FETCH_FAILURE, "请求失败时提示", "片段服务器暂时不可用时显示 Toast", false)
         addToggle(body, SettingsContract.KEY_SHOW_TITLE_LABEL, "在标题前显示片段标签", "按已启用的片段分类显示彩色标签", true)
+        addToggle(
+            body,
+            SettingsContract.KEY_THUMBNAIL_LABELS,
+            "在推荐封面显示整片标签",
+            "按上游批量查询整片标签，在推荐卡片封面左上角显示分类徽标",
+            true,
+        )
         addToggle(body, SettingsContract.KEY_SHOW_PROGRESS_MARKERS, "在进度条标记片段", "使用分类颜色标出特殊片段所在区间", true)
         addToggle(body, SettingsContract.KEY_SKIP_ON_SEEK, "快进到片段中间时仍跳过", "对应网页端的“快进到片段中间时仍然跳过”", true)
         addToggle(
@@ -391,10 +399,10 @@ class SettingsActivity : AppCompatActivity() {
             val row = materialSettingRow(this, name.categoryLabel(), "", colors)
             categorySummaryViews[name] = row.summary
             row.card.setOnClickListener {
-                val mode = CategoryMode.fromPersisted(
+                val mode = SettingsContract.normalizeCategoryMode(name, CategoryMode.fromPersisted(
                     preferences.getString(SettingsContract.categoryModeKey(name), null),
                     SettingsContract.defaultCategoryMode(name),
-                )
+                ))
                 showMaterialCategorySettings(
                     this,
                     name,
@@ -508,12 +516,12 @@ class SettingsActivity : AppCompatActivity() {
     private fun refreshCategorySummaries() {
         SettingsContract.CATEGORIES.forEach { category ->
             val view = categorySummaryViews[category] ?: return@forEach
-            val mode = CategoryMode.fromPersisted(
+            val mode = SettingsContract.normalizeCategoryMode(category, CategoryMode.fromPersisted(
                 preferences.getString(SettingsContract.categoryModeKey(category), null),
                 SettingsContract.defaultCategoryMode(category),
-            )
+            ))
             val custom = CategoryColors.normalize(preferences.getString(SettingsContract.categoryColorKey(category), ""))
-            view.text = "${CATEGORY_BEHAVIOR_LABELS[mode.ordinal]} · ${custom ?: "默认颜色"}；${categorySummary(category)}"
+            view.text = "${categoryModeLabel(category, mode)} · ${custom ?: "默认颜色"}；${categorySummary(category)}"
         }
     }
 
@@ -859,6 +867,7 @@ class SettingsActivity : AppCompatActivity() {
         putBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, preferences.getBoolean(SettingsContract.KEY_NOTIFY_SKIPPED, true))
         putBoolean(SettingsContract.KEY_NOTIFY_FETCH_FAILURE, preferences.getBoolean(SettingsContract.KEY_NOTIFY_FETCH_FAILURE, false))
         putBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, preferences.getBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, true))
+        putBoolean(SettingsContract.KEY_THUMBNAIL_LABELS, preferences.getBoolean(SettingsContract.KEY_THUMBNAIL_LABELS, true))
         putBoolean(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, preferences.getBoolean(SettingsContract.KEY_SHOW_PROGRESS_MARKERS, true))
         putBoolean(SettingsContract.KEY_SKIP_ON_SEEK, preferences.getBoolean(SettingsContract.KEY_SKIP_ON_SEEK, true))
         putBoolean(SettingsContract.KEY_MUTE_SEGMENTS, preferences.getBoolean(SettingsContract.KEY_MUTE_SEGMENTS, true))
@@ -931,6 +940,8 @@ class SettingsActivity : AppCompatActivity() {
         "padding" -> "黑屏或与主体无关的填充画面"
         "music_offtopic" -> "音乐视频中的非音乐部分"
         "jumpscare" -> "突发大音量、跳脸、恐怖音效及意外惊吓"
+        "exclusive_access" -> "整片标签，仅标记整个视频；适用于免费或获补贴的产品、服务或场地"
+        "poi_highlight" -> "多数人寻找的空降时间，例如“封面在 12:34”"
         else -> category
     }
 

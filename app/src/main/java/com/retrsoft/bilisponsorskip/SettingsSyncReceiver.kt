@@ -64,6 +64,10 @@ class SettingsSyncReceiver : BroadcastReceiver() {
                 defaults.notifyFetchFailure,
             ),
             showTitleLabel = preferences.getBoolean(SettingsContract.KEY_SHOW_TITLE_LABEL, defaults.showTitleLabel),
+            thumbnailLabels = preferences.getBoolean(
+                SettingsContract.KEY_THUMBNAIL_LABELS,
+                defaults.thumbnailLabels,
+            ),
             showProgressMarkers = preferences.getBoolean(
                 SettingsContract.KEY_SHOW_PROGRESS_MARKERS,
                 defaults.showProgressMarkers,
